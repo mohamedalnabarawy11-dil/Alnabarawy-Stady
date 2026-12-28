@@ -75,7 +75,7 @@ import com.example.ui.TeacherUiState
 import com.example.ui.components.LuxuryGoldButton
 import com.example.ui.components.LuxuryPressableBox
 import com.example.ui.components.LuxurySectionCard
-import com.example.ui.components.MultiImagePickerBar
+import com.example.ui.components.PlusAttachmentComposer
 import com.example.ui.components.SubjectSelectorRow
 import com.example.ui.components.TeacherLoadingCard
 import com.example.ui.theme.LocalNabraawyColors
@@ -92,6 +92,7 @@ fun TeacherLessonScreen(
     onLessonTextChange: (String) -> Unit,
     onAddBitmaps: (List<Bitmap>) -> Unit,
     onRemoveBitmapAt: (Int) -> Unit,
+    onClearBitmaps: () -> Unit,
     onCramModeChange: (Boolean) -> Unit,
     onClearMemory: () -> Unit,
     onExplainLesson: () -> Unit,
@@ -169,40 +170,19 @@ fun TeacherLessonScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    MultiImagePickerBar(
+                    PlusAttachmentComposer(
+                        textValue = state.lessonText,
+                        onTextChange = onLessonTextChange,
+                        placeholder = strings.lessonInputHint,
                         bitmaps = state.attachedBitmaps,
                         strings = strings,
                         soundEngine = soundEngine,
                         onAddBitmaps = onAddBitmaps,
                         onRemoveBitmapAt = onRemoveBitmapAt,
-                        testTagPrefix = "teacher"
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    OutlinedTextField(
-                        value = state.lessonText,
-                        onValueChange = onLessonTextChange,
-                        placeholder = {
-                            Text(
-                                text = strings.lessonInputHint,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.secondaryText
-                            )
-                        },
-                        minLines = 4,
+                        onClearBitmaps = onClearBitmaps,
+                        minLines = 3,
                         maxLines = 8,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.gold,
-                            unfocusedBorderColor = palette.cardBorder,
-                            focusedTextColor = palette.primaryText,
-                            unfocusedTextColor = palette.primaryText,
-                            cursorColor = palette.gold
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("lesson_text_input")
+                        testTagPrefix = "teacher"
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -303,6 +283,44 @@ fun TeacherLessonScreen(
         // 3. Structured Lesson Breakdown (4 Clearly Separated Cards)
         val breakdown = state.breakdown
         if (breakdown != null && !state.isLoading) {
+            if (breakdown.teacherAck.isNotBlank()) {
+                item {
+                    Box(modifier = Modifier.widthIn(max = 760.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = palette.gold.copy(alpha = 0.14f),
+                            border = BorderStroke(1.2.dp, palette.gold),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = strings.teacherAckTitle,
+                                    tint = palette.gold,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = strings.teacherAckTitle,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = palette.gold
+                                    )
+                                    Text(
+                                        text = breakdown.teacherAck,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = palette.primaryText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 Box(modifier = Modifier.widthIn(max = 760.dp)) {
                     Text(

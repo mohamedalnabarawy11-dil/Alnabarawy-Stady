@@ -84,7 +84,7 @@ import com.example.ui.ExamUiState
 import com.example.ui.components.LuxuryGoldButton
 import com.example.ui.components.LuxuryPressableBox
 import com.example.ui.components.LuxurySectionCard
-import com.example.ui.components.MultiImagePickerBar
+import com.example.ui.components.PlusAttachmentComposer
 import com.example.ui.components.QuestionDiagramCard
 import com.example.ui.components.SubjectSelectorRow
 import com.example.ui.components.TeacherLoadingCard
@@ -104,6 +104,7 @@ fun ExamRecitationScreen(
     onSourceTextChange: (String) -> Unit,
     onAddBitmaps: (List<Bitmap>) -> Unit,
     onRemoveBitmapAt: (Int) -> Unit,
+    onClearBitmaps: () -> Unit,
     onImportLastLesson: () -> Unit,
     onModeChange: (ExamMode) -> Unit,
     onTypeChange: (ExamType) -> Unit,
@@ -206,51 +207,20 @@ fun ExamRecitationScreen(
 
                                 Spacer(modifier = Modifier.height(10.dp))
 
-                                MultiImagePickerBar(
+                                PlusAttachmentComposer(
+                                    textValue = state.sourceText,
+                                    onTextChange = onSourceTextChange,
+                                    placeholder = strings.examSourceHint,
                                     bitmaps = state.attachedBitmaps,
                                     strings = strings,
                                     soundEngine = soundEngine,
                                     onAddBitmaps = onAddBitmaps,
                                     onRemoveBitmapAt = onRemoveBitmapAt,
-                                    testTagPrefix = "exam"
-                                )
-
-                                Spacer(modifier = Modifier.height(10.dp))
-
-                                LuxuryGoldButton(
-                                    text = strings.importLastLesson,
-                                    icon = Icons.Filled.FileDownload,
-                                    onClick = onImportLastLesson,
-                                    soundEngine = soundEngine,
-                                    isPrimary = false,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                Spacer(modifier = Modifier.height(10.dp))
-
-                                OutlinedTextField(
-                                    value = state.sourceText,
-                                    onValueChange = onSourceTextChange,
-                                    placeholder = {
-                                        Text(
-                                            text = strings.examSourceHint,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = palette.secondaryText
-                                        )
-                                    },
+                                    onClearBitmaps = onClearBitmaps,
+                                    onImportLastLesson = onImportLastLesson,
                                     minLines = 3,
                                     maxLines = 6,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = palette.gold,
-                                        unfocusedBorderColor = palette.cardBorder,
-                                        focusedTextColor = palette.primaryText,
-                                        unfocusedTextColor = palette.primaryText,
-                                        cursorColor = palette.gold
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("exam_source_input")
+                                    testTagPrefix = "exam"
                                 )
 
                                 Spacer(modifier = Modifier.height(14.dp))

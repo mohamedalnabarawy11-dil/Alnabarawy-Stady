@@ -54,9 +54,9 @@ class GeminiStudyRepository {
         OkHttpClient.Builder()
             .dns(ipv4FirstDns)
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(50, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
-            .callTimeout(35, TimeUnit.SECONDS)
+            .callTimeout(55, TimeUnit.SECONDS)
             .build()
     }
 
@@ -163,6 +163,41 @@ class GeminiStudyRepository {
         }
     }
 
+    private class TruncatedResponseException(message: String) : IOException(message)
+
+    private fun extractFinishReason(rawBody: String): String {
+        return try {
+            val root = JSONObject(rawBody)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+            candidates.getJSONObject(0).optString("finishReason").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * Converts technical API / JSON exceptions into short, clear user-facing messages
+     * so raw JSON payloads are NEVER dumped onto the student's screen.
+     */
+    fun friendlyErrorMessage(e: Exception, lang: AppLanguage): String {
+        val strings = com.example.i18n.stringsFor(lang)
+        val msg = e.message.orEmpty()
+        return when {
+            msg.contains("key is not configured", ignoreCase = true) -> strings.keyMissingNotice
+            e is TruncatedResponseException ||
+                msg.contains("Unterminated", ignoreCase = true) ||
+                msg.contains("End of input", ignoreCase = true) ||
+                msg.contains("Expected ", ignoreCase = true) ||
+                e is org.json.JSONException -> strings.friendlyErrorTruncated
+            e is java.net.SocketTimeoutException ||
+                e is java.net.UnknownHostException ||
+                e is java.net.ConnectException ||
+                e is kotlinx.coroutines.TimeoutCancellationException -> strings.friendlyErrorNetwork
+            else -> strings.friendlyErrorGeneric
+        }
+    }
+
     private data class RawApiResult(
         val text: String,
         val groundingSources: String = ""
@@ -242,6 +277,10 @@ class GeminiStudyRepository {
                                 }
                                 val text = extractCandidateText(rawBody)
                                     ?: throw IOException("Empty response from Gemini.")
+                                val finishReason = extractFinishReason(rawBody)
+                                if (responseSchema != null && finishReason == "MAX_TOKENS") {
+                                    throw TruncatedResponseException("Response hit MAX_TOKENS on $modelId")
+                                }
                                 val sources = if (useSearch) extractGroundingSources(rawBody) else ""
                                 RawApiResult(
                                     text = cleanJsonIfNeeded(text, responseSchema != null),
@@ -266,6 +305,18 @@ class GeminiStudyRepository {
                         attempt--
                         continue
                     }
+                    if (e is TruncatedResponseException) {
+                        // Disable thinking on retry so 100% of token budget goes to the answer
+                        if (useThinking && attempt < 2) {
+                            useThinking = false
+                            onRetrying?.invoke()
+                            continue
+                        }
+                        if (modelIdx < MODELS_FALLBACK.lastIndex) {
+                            onRetrying?.invoke()
+                        }
+                        break
+                    }
                     val transientRateOrBusy = e is HttpStatusException && e.statusCode in listOf(429, 503)
                     if (transientRateOrBusy && attempt < 2) {
                         onRetrying?.invoke()
@@ -286,10 +337,10 @@ class GeminiStudyRepository {
         prompt: String,
         bitmaps: List<Bitmap> = emptyList(),
         responseSchema: JSONObject? = null,
-        thinkingLevel: String? = "low",
-        maxOutputTokens: Int = 2200,
+        thinkingLevel: String? = "minimal",
+        maxOutputTokens: Int = 4096,
         enableGoogleSearch: Boolean = false,
-        timeoutMs: Long = 32_000L,
+        timeoutMs: Long = 48_000L,
         onRetrying: (() -> Unit)? = null
     ): String = callGenerateContentWithMeta(
         prompt = prompt,
@@ -349,6 +400,7 @@ class GeminiStudyRepository {
             }
             appendLine(subjectRule)
             appendLine("ACCURACY RULE: Base explanations strictly on verified curriculum facts and trusted scholarly consensus. Never guess uncertain facts.")
+            appendLine("NATURAL HUMAN TONE: Talk like a warm, sharp, real Egyptian teacher who listens carefully! Always understand every custom instruction the student wrote (e.g., specific question numbers, focus areas, tone, length, or style) and acknowledge it warmly ('تمام ماشي، فهمت طلبك...' / 'Got it! I'll do exactly that...').")
             if (memoryContext.isNotBlank()) {
                 appendLine("\nSESSION MEMORY (respect previous instructions & preferences from the student):\n$memoryContext")
             }
@@ -385,9 +437,9 @@ class GeminiStudyRepository {
         val res = callGenerateContentWithMeta(
             prompt = prompt,
             thinkingLevel = "minimal",
-            maxOutputTokens = 1000,
+            maxOutputTokens = 2048,
             enableGoogleSearch = true,
-            timeoutMs = 20_000L,
+            timeoutMs = 25_000L,
             onRetrying = onRetrying
         )
 
@@ -444,11 +496,12 @@ class GeminiStudyRepository {
             appendLine("Read ALL attached lesson images and text carefully. Follow any custom student instructions embedded in the text.")
             appendLine("If a detail isn't in the provided page, verify it accurately using established textbook/scholar knowledge before explaining.")
             appendLine("Strictly separate into JSON:")
-            appendLine("1) title")
-            appendLine("2) simplifiedExplanation")
-            appendLine("3) outsideConnections")
-            appendLine("4) importantQuestionsRadar")
-            appendLine("5) mustMemorize")
+            appendLine("1) teacherAck — a short warm 1-sentence human confirmation addressing the student's exact request (e.g., 'تمام ماشي! فهمت طلبك، هشرحلك الدرس مبسط مع التركيز على القوانين زي ما طلبت.')")
+            appendLine("2) title")
+            appendLine("3) simplifiedExplanation")
+            appendLine("4) outsideConnections")
+            appendLine("5) importantQuestionsRadar")
+            appendLine("6) mustMemorize")
             if (!lessonText.isNullOrBlank()) {
                 appendLine("\nLesson Text & Student Instructions:\n$lessonText")
             }
@@ -459,6 +512,7 @@ class GeminiStudyRepository {
             .put(
                 "properties",
                 JSONObject()
+                    .put("teacherAck", JSONObject().put("type", "STRING"))
                     .put("title", JSONObject().put("type", "STRING"))
                     .put("simplifiedExplanation", JSONObject().put("type", "STRING"))
                     .put("outsideConnections", JSONObject().put("type", "STRING"))
@@ -467,21 +521,22 @@ class GeminiStudyRepository {
             )
             .put(
                 "required",
-                JSONArray(listOf("title", "simplifiedExplanation", "outsideConnections", "importantQuestionsRadar", "mustMemorize"))
+                JSONArray(listOf("teacherAck", "title", "simplifiedExplanation", "outsideConnections", "importantQuestionsRadar", "mustMemorize"))
             )
 
         val raw = callGenerateContent(
             prompt = prompt,
             bitmaps = bitmaps,
             responseSchema = schema,
-            thinkingLevel = if (cramMode) "minimal" else "low",
-            maxOutputTokens = 2600,
+            thinkingLevel = "minimal",
+            maxOutputTokens = 6144,
             onRetrying = onRetrying
         )
 
         val json = JSONObject(raw)
         return LessonBreakdown(
             title = json.optString("title").ifBlank { subjectName.ifBlank { if (lang == AppLanguage.AR) "شرح الدرس" else "Lesson Breakdown" } },
+            teacherAck = json.optString("teacherAck").trim(),
             simplifiedExplanation = json.optString("simplifiedExplanation"),
             outsideConnections = json.optString("outsideConnections"),
             importantQuestionsRadar = json.optString("importantQuestionsRadar"),
@@ -628,7 +683,8 @@ class GeminiStudyRepository {
         val prompt = buildString {
             appendLine(studySystemHeader(profile, subjectName, lang, memoryContext))
             appendLine("Solve ALL homework questions shown in the attached images and/or written text accurately.")
-            appendLine("Follow any specific instructions from the student (e.g. solve only certain numbers or use a specific method).")
+            appendLine("Follow every specific instruction from the student faithfully (e.g. solve only certain numbers, use a specific method, keep it brief, etc.).")
+            appendLine("In `teacherAck`, write a warm 1-sentence human confirmation of what you understood and are about to do (e.g., 'تمام ماشي! فهمت طلبك، هحللك المسائل المطلوبة خطوة بخطوة وبأبسط طريقة.').")
             appendLine(modeInstruction)
             if (!questionText.isNullOrBlank()) {
                 appendLine("\nStudent Homework Text & Instructions:\n$questionText")
@@ -640,22 +696,24 @@ class GeminiStudyRepository {
             .put(
                 "properties",
                 JSONObject()
+                    .put("teacherAck", JSONObject().put("type", "STRING"))
                     .put("answersOnly", JSONObject().put("type", "STRING"))
                     .put("detailedExplanation", JSONObject().put("type", "STRING"))
             )
-            .put("required", JSONArray(listOf("answersOnly", "detailedExplanation")))
+            .put("required", JSONArray(listOf("teacherAck", "answersOnly", "detailedExplanation")))
 
         val raw = callGenerateContent(
             prompt = prompt,
             bitmaps = bitmaps,
             responseSchema = schema,
-            thinkingLevel = if (mode == HomeworkMode.QUICK_ANSWERS) "minimal" else "low",
-            maxOutputTokens = 2600,
+            thinkingLevel = "minimal",
+            maxOutputTokens = 6144,
             onRetrying = onRetrying
         )
 
         val json = JSONObject(raw)
         return HomeworkSolution(
+            teacherAck = json.optString("teacherAck").trim(),
             answersOnly = json.optString("answersOnly").trim(),
             detailedExplanation = if (mode == HomeworkMode.DETAILED_EXPLANATION) {
                 json.optString("detailedExplanation").trim()
@@ -664,6 +722,73 @@ class GeminiStudyRepository {
             mode = mode
         )
     }
+
+    fun answerHomeworkFollowUpStream(
+        profile: UserPreferences,
+        subjectName: String,
+        homeworkContext: String,
+        studentFollowUp: String,
+        memoryContext: String,
+        lang: AppLanguage
+    ): Flow<String> = flow {
+        val apiKey = requireApiKey()
+        val prompt = buildString {
+            appendLine(studySystemHeader(profile, subjectName, lang, memoryContext))
+            appendLine("The student is replying to your homework solution with a follow-up request or question. Respond naturally like a real caring tutor ('تمام ماشي...' / 'Sure! ...') and directly fulfill what they asked.")
+            appendLine("\nPrevious Homework Solution:\n${homeworkContext.take(3500)}")
+            appendLine("\nStudent's Follow-up:\n$studentFollowUp")
+        }
+
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val accumulated = StringBuilder()
+        var streamed = false
+        for (modelId in MODELS_FALLBACK) {
+            try {
+                val thinking = if (modelId.contains("lite")) null else "minimal"
+                val payload = buildRequestJson(
+                    prompt = prompt,
+                    thinkingLevel = thinking,
+                    maxOutputTokens = 2500
+                ).toString()
+                val request = Request.Builder()
+                    .url("$BASE_URL/$modelId:streamGenerateContent?alt=sse")
+                    .addHeader("x-goog-api-key", apiKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toRequestBody(mediaType))
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val errBody = response.body?.string().orEmpty()
+                        throw HttpStatusException(response.code, "HTTP ${response.code}: ${extractApiError(errBody, response.code)}")
+                    }
+                    val source = response.body?.source() ?: throw IOException("Empty stream body")
+                    while (!source.exhausted()) {
+                        val line = source.readUtf8Line() ?: break
+                        if (line.startsWith("data:")) {
+                            val dataStr = line.removePrefix("data:").trim()
+                            if (dataStr.isNotEmpty() && dataStr != "[DONE]") {
+                                val chunkText = extractCandidateText(dataStr)
+                                if (!chunkText.isNullOrEmpty()) {
+                                    accumulated.append(chunkText)
+                                    emit(accumulated.toString())
+                                    streamed = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if (streamed) return@flow
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Homework follow-up stream ($modelId) failed: ${e.message}")
+                accumulated.clear()
+            }
+        }
+        val full = callGenerateContent(prompt = prompt, thinkingLevel = "minimal", maxOutputTokens = 2500)
+        emit(full)
+    }.flowOn(Dispatchers.IO)
 
     suspend fun generateQuickPracticeDrill(
         profile: UserPreferences,
@@ -723,7 +848,7 @@ class GeminiStudyRepository {
         val prompt = buildString {
             appendLine(studySystemHeader(profile, subjectName, lang))
             appendLine("CRITICAL EXAM RULE: Generate EXACTLY $count authentic exam questions closely matching the student's content and official grade exam style.")
-            appendLine("If the source images or text contain diagrams/maps/charts/circuits/shapes (like Social Studies, Science, Geometry), include a native structured `diagram` object so the app renders a crisp visual diagram above the question!")
+            appendLine("If the source images or text contain diagrams/maps/charts/circuits/shapes (like Social Studies, Science, Geometry), include a compact `diagram` object so the app renders a crisp visual diagram above the question. Otherwise OMIT the `diagram` field completely to stay concise and fast.")
             appendLine("Valid diagramType values: NONE, FLOW_STEPS, GEOMETRY_TRIANGLE, GEOMETRY_RECT, CHART_BAR, MAP_COMPASS, LABELED_BOX.")
             appendLine("For GEOMETRY_TRIANGLE/RECT provide side/angle labels in `labels`. For CHART_BAR provide matching `labels` and numeric `values`. For MAP_COMPASS provide compass/region labels in `labels` (order: North, East, South, West, Center). For FLOW_STEPS/LABELED_BOX provide 2-4 crisp labels.")
             appendLine(typeDirective)
@@ -770,7 +895,7 @@ class GeminiStudyRepository {
                     .put("correctAnswer", JSONObject().put("type", "STRING"))
                     .put("explanation", JSONObject().put("type", "STRING"))
             )
-            .put("required", JSONArray(listOf("type", "questionText", "options", "stepPrompts", "diagram", "correctAnswer", "explanation")))
+            .put("required", JSONArray(listOf("type", "questionText", "options", "stepPrompts", "correctAnswer", "explanation")))
 
         val schema = JSONObject()
             .put("type", "OBJECT")
@@ -787,13 +912,17 @@ class GeminiStudyRepository {
             prompt = prompt,
             bitmaps = bitmaps,
             responseSchema = schema,
-            thinkingLevel = if (difficulty == ExamDifficulty.HARD) "low" else "minimal",
-            maxOutputTokens = 3200,
+            thinkingLevel = "minimal",
+            maxOutputTokens = 8192,
             onRetrying = onRetrying
         )
 
-        val root = JSONObject(raw)
-        val arr = root.optJSONArray("questions") ?: JSONArray()
+        val arr = try {
+            JSONObject(raw).optJSONArray("questions") ?: JSONArray()
+        } catch (e: Exception) {
+            Log.w(TAG, "Primary exam JSON parse failed, attempting salvage", e)
+            salvageQuestionObjectsFromRaw(raw)
+        }
         val questions = mutableListOf<ExamQuestion>()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
@@ -836,8 +965,56 @@ class GeminiStudyRepository {
                 )
             )
         }
-        if (questions.isEmpty()) throw IllegalStateException("No questions generated from content.")
+        if (questions.isEmpty()) throw TruncatedResponseException("No complete questions parsed from response.")
         return questions
+    }
+
+    /**
+     * Emergency recovery if an extremely large exam ever cuts off mid-array:
+     * extracts every fully closed JSON question object inside `"questions":[...]`.
+     */
+    private fun salvageQuestionObjectsFromRaw(raw: String): JSONArray {
+        val result = JSONArray()
+        val startIdx = raw.indexOf('[')
+        if (startIdx < 0) return result
+        var depth = 0
+        var inStr = false
+        var escape = false
+        var objStart = -1
+        for (i in (startIdx + 1) until raw.length) {
+            val c = raw[i]
+            if (escape) {
+                escape = false
+                continue
+            }
+            if (c == '\\' && inStr) {
+                escape = true
+                continue
+            }
+            if (c == '"') {
+                inStr = !inStr
+                continue
+            }
+            if (inStr) continue
+            if (c == '{') {
+                if (depth == 0) objStart = i
+                depth++
+            } else if (c == '}') {
+                depth--
+                if (depth == 0 && objStart >= 0) {
+                    val candidate = raw.substring(objStart, i + 1)
+                    try {
+                        val obj = JSONObject(candidate)
+                        if (obj.has("questionText") && obj.has("correctAnswer")) {
+                            result.put(obj)
+                        }
+                    } catch (_: Exception) {
+                    }
+                    objStart = -1
+                }
+            }
+        }
+        return result
     }
 
     private fun normalizeAnswerText(raw: String): String {
@@ -923,6 +1100,7 @@ class GeminiStudyRepository {
                 prompt = prompt,
                 responseSchema = schema,
                 thinkingLevel = "minimal",
+                maxOutputTokens = 4096,
                 onRetrying = onRetrying
             )
             val root = JSONObject(raw)
@@ -1071,6 +1249,7 @@ class GeminiStudyRepository {
             bitmaps = bitmaps,
             responseSchema = schema,
             thinkingLevel = "minimal",
+            maxOutputTokens = 4096,
             onRetrying = onRetrying
         )
 

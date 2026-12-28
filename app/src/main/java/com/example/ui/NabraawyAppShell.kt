@@ -447,6 +447,7 @@ private fun MainWorkspaceShell(
                                 onLessonTextChange = viewModel::updateLessonText,
                                 onAddBitmaps = viewModel::addTeacherBitmaps,
                                 onRemoveBitmapAt = viewModel::removeTeacherBitmapAt,
+                                onClearBitmaps = viewModel::clearTeacherBitmaps,
                                 onCramModeChange = viewModel::setCramMode,
                                 onClearMemory = viewModel::clearTeacherMemory,
                                 onExplainLesson = viewModel::explainLesson,
@@ -476,6 +477,7 @@ private fun MainWorkspaceShell(
                                 onSourceTextChange = viewModel::updateExamSourceText,
                                 onAddBitmaps = viewModel::addExamBitmaps,
                                 onRemoveBitmapAt = viewModel::removeExamBitmapAt,
+                                onClearBitmaps = viewModel::clearExamBitmaps,
                                 onImportLastLesson = viewModel::importLastLessonIntoExam,
                                 onModeChange = viewModel::setExamMode,
                                 onTypeChange = viewModel::setExamType,
@@ -511,8 +513,12 @@ private fun MainWorkspaceShell(
                                 onQuestionTextChange = viewModel::updateHomeworkText,
                                 onAddBitmaps = viewModel::addHomeworkBitmaps,
                                 onRemoveBitmapAt = viewModel::removeHomeworkBitmapAt,
+                                onClearBitmaps = viewModel::clearHomeworkBitmaps,
+                                onImportLastLesson = viewModel::importLastLessonIntoHomework,
                                 onModeChange = viewModel::setHomeworkMode,
                                 onSolveHomework = viewModel::solveHomework,
+                                onFollowUpInputChange = viewModel::updateHomeworkFollowUpInput,
+                                onSendFollowUp = viewModel::askHomeworkFollowUp,
                                 onLoadHistory = viewModel::loadHomeworkHistory,
                                 onDeleteHistory = viewModel::deleteHomeworkHistory
                             )

@@ -26,6 +26,7 @@ enum class HomeworkMode {
 
 data class LessonBreakdown(
     val title: String,
+    val teacherAck: String = "",
     val simplifiedExplanation: String,
     val outsideConnections: String,
     val importantQuestionsRadar: String,
@@ -84,6 +85,7 @@ data class GeneratedFlashcard(
 )
 
 data class HomeworkSolution(
+    val teacherAck: String = "",
     val answersOnly: String,
     val detailedExplanation: String,
     val subjectUsed: String,

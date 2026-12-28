@@ -119,7 +119,10 @@ data class HomeworkUiState(
     val isSolving: Boolean = false,
     val isRetrying: Boolean = false,
     val errorMessage: String? = null,
-    val solution: HomeworkSolution? = null
+    val solution: HomeworkSolution? = null,
+    val followUpInput: String = "",
+    val followUpAnswer: String = "",
+    val isFollowingUp: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -193,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var timerJob: Job? = null
     private var clarifyJob: Job? = null
+    private var homeworkFollowUpJob: Job? = null
     private var syncJob: Job? = null
 
     init {
@@ -386,6 +390,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearTeacherBitmaps() {
+        _teacherState.update { it.copy(attachedBitmaps = emptyList()) }
+    }
+
     fun setCramMode(enabled: Boolean) {
         _teacherState.update { it.copy(cramMode = enabled) }
     }
@@ -475,7 +483,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isLoading = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to explain lesson."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -561,7 +569,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _teacherState.update {
                     it.copy(
                         isClarifying = false,
-                        errorMessage = e.localizedMessage ?: "Could not clarify point."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -615,7 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isEvaluating = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Evaluation failed."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -657,7 +665,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _teacherState.update {
                     it.copy(
                         isGeneratingDrill = false,
-                        errorMessage = e.localizedMessage ?: "Could not generate drill."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -703,7 +711,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 _teacherState.update {
-                    it.copy(isCheckingDrill = false, errorMessage = e.localizedMessage)
+                    it.copy(isCheckingDrill = false, errorMessage = aiRepo.friendlyErrorMessage(e, lang))
                 }
             }
         }
@@ -750,6 +758,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _examState.update { state ->
             state.copy(attachedBitmaps = state.attachedBitmaps.filterIndexed { i, _ -> i != index })
         }
+    }
+
+    fun clearExamBitmaps() {
+        _examState.update { it.copy(attachedBitmaps = emptyList()) }
     }
 
     fun importLastLessonIntoExam() {
@@ -840,7 +852,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isGenerating = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to generate exam."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -928,7 +940,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isGrading = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to grade exam."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -975,7 +987,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isGrading = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Grading failed."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -1073,7 +1085,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 _examState.update {
-                    it.copy(isCheckingMistakeDrill = false, errorMessage = e.localizedMessage)
+                    it.copy(isCheckingMistakeDrill = false, errorMessage = aiRepo.friendlyErrorMessage(e, lang))
                 }
             }
         }
@@ -1135,7 +1147,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isGenerating = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to generate flashcards."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -1176,6 +1188,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearHomeworkBitmaps() {
+        _homeworkState.update { it.copy(attachedBitmaps = emptyList()) }
+    }
+
+    fun importLastLessonIntoHomework() {
+        val tState = _teacherState.value
+        val combined = buildString {
+            tState.breakdown?.let { b ->
+                appendLine(b.title)
+                appendLine(b.mustMemorize)
+            } ?: append(tState.lessonText)
+        }.trim()
+        _homeworkState.update {
+            it.copy(
+                selectedSubject = tState.selectedSubject.ifBlank { it.selectedSubject },
+                questionText = if (it.questionText.isBlank()) combined else "${it.questionText}\n$combined",
+                attachedBitmaps = if (it.attachedBitmaps.isEmpty()) tState.attachedBitmaps else it.attachedBitmaps,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun updateHomeworkFollowUpInput(text: String) {
+        _homeworkState.update { it.copy(followUpInput = text) }
+    }
+
+    fun askHomeworkFollowUp() {
+        val state = _homeworkState.value
+        val sol = state.solution ?: return
+        val followUp = state.followUpInput.trim()
+        if (followUp.isBlank()) return
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
+
+        homeworkFollowUpJob?.cancel()
+        homeworkFollowUpJob = viewModelScope.launch {
+            _homeworkState.update {
+                it.copy(isFollowingUp = true, followUpAnswer = "", errorMessage = null)
+            }
+            val contextText = "${sol.answersOnly}\n${sol.detailedExplanation}"
+            try {
+                val memoryCtx = loadMemoryContext("HOMEWORK", limit = 6)
+                var finalReply = ""
+                aiRepo.answerHomeworkFollowUpStream(
+                    profile = pref,
+                    subjectName = activeSubject,
+                    homeworkContext = contextText,
+                    studentFollowUp = followUp,
+                    memoryContext = memoryCtx,
+                    lang = lang
+                ).collect { partial ->
+                    finalReply = partial
+                    _homeworkState.update { it.copy(followUpAnswer = partial) }
+                }
+                appendMemoryTurn("HOMEWORK", activeSubject, "USER", followUp)
+                appendMemoryTurn("HOMEWORK", activeSubject, "TUTOR", finalReply.take(350))
+                _homeworkState.update { it.copy(isFollowingUp = false, followUpInput = "") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "askHomeworkFollowUp failed", e)
+                _homeworkState.update {
+                    it.copy(
+                        isFollowingUp = false,
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
+                    )
+                }
+            }
+        }
+    }
+
     fun setHomeworkMode(mode: HomeworkMode) {
         _homeworkState.update { it.copy(mode = mode) }
     }
@@ -1196,7 +1280,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isSolving = true,
                     isRetrying = false,
-                    errorMessage = null
+                    errorMessage = null,
+                    followUpAnswer = ""
                 )
             }
             try {
@@ -1242,7 +1327,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isSolving = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to solve homework."
+                        errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )
                 }
             }
@@ -1278,6 +1363,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         timerJob?.cancel()
         clarifyJob?.cancel()
+        homeworkFollowUpJob?.cancel()
         syncJob?.cancel()
         soundEngine.release()
     }

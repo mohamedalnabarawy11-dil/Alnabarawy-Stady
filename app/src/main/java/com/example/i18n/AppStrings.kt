@@ -152,7 +152,17 @@ data class AppStrings(
     val trueOption: String,
     val falseOption: String,
     val understoodCelebration: String,
-    val keyMissingNotice: String
+    val keyMissingNotice: String,
+    val attachMenuTitle: String,
+    val clearPhotosBtn: String,
+    val cameraFrameHint: String,
+    val teacherAckTitle: String,
+    val homeworkFollowUpTitle: String,
+    val homeworkFollowUpHint: String,
+    val homeworkFollowUpBtn: String,
+    val friendlyErrorTruncated: String,
+    val friendlyErrorNetwork: String,
+    val friendlyErrorGeneric: String
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
@@ -296,7 +306,17 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
         trueOption = "صح",
         falseOption = "غلط",
         understoodCelebration = "عاش يا بطل! تم تسجيل إتقانك للدرس بنجاح.",
-        keyMissingNotice = "اتصال الذكاء الاصطناعي يحتاج تفعيل مفتاح الخدمة في إعدادات البناء."
+        keyMissingNotice = "اتصال الذكاء الاصطناعي يحتاج تفعيل مفتاح الخدمة في إعدادات البناء.",
+        attachMenuTitle = "إضافة مرفقات",
+        clearPhotosBtn = "مسح الصور المرفقة",
+        cameraFrameHint = "وجّه الكاميرا لتظهر الصفحة كاملة داخل الإطار",
+        teacherAckTitle = "رد الأستاذ عليك",
+        homeworkFollowUpTitle = "عايز تعديل أو توضيح على الحل؟",
+        homeworkFollowUpHint = "مثلاً: تمام بس بسّط رقم ٢ أو اكتب خطوات أكتر...",
+        homeworkFollowUpBtn = "ابعت للأستاذ",
+        friendlyErrorTruncated = "الإجابة كانت طويلة جداً فانقطعت. قلّل عدد الأسئلة أو اضغط المحاولة مرة أخرى وسأجهزها فوراً.",
+        friendlyErrorNetwork = "الاتصال بطيء حالياً أو غير متاح. تأكد من الإنترنت وحاول مرة أخرى.",
+        friendlyErrorGeneric = "حصل خطأ بسيط أثناء تجهيز الرد. اضغط مرة أخرى وسأجهزها لك فوراً."
     )
 
     AppLanguage.EN -> AppStrings(
@@ -439,6 +459,16 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
         trueOption = "True",
         falseOption = "False",
         understoodCelebration = "Bravo! Marked this lesson as mastered.",
-        keyMissingNotice = "AI service key is not configured in this build."
+        keyMissingNotice = "AI service key is not configured in this build.",
+        attachMenuTitle = "Add Attachments",
+        clearPhotosBtn = "Clear Attached Photos",
+        cameraFrameHint = "Frame the full page clearly inside the box",
+        teacherAckTitle = "Teacher's Reply",
+        homeworkFollowUpTitle = "Want a tweak or follow-up?",
+        homeworkFollowUpHint = "e.g., simplify #2 or explain it another way...",
+        homeworkFollowUpBtn = "Send to Tutor",
+        friendlyErrorTruncated = "The answer was too long and got cut off. Try fewer questions or tap again.",
+        friendlyErrorNetwork = "Connection is slow or unavailable. Check your internet and try again.",
+        friendlyErrorGeneric = "Something hiccuped while preparing the response. Please tap retry."
     )
 }
