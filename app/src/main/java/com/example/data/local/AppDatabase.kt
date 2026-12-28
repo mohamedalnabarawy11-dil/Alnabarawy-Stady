@@ -10,11 +10,11 @@ import androidx.room.RoomDatabase
         LessonEntity::class,
         MistakeEntity::class,
         FlashcardEntity::class,
-        BusySlotEntity::class,
-        SubjectPrefEntity::class,
-        ScheduleSessionEntity::class
+        CurriculumCacheEntity::class,
+        MemoryTurnEntity::class,
+        HomeworkHistoryEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -30,7 +30,10 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "nabraawy_study.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

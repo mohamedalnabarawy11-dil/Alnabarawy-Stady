@@ -7,6 +7,7 @@ import androidx.room.PrimaryKey
 data class LessonEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
+    val subject: String = "",
     val sourceText: String,
     val cramMode: Boolean,
     val simplifiedExplanation: String,
@@ -38,32 +39,34 @@ data class FlashcardEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "busy_slots")
-data class BusySlotEntity(
-    @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val label: String,
-    val startMinutes: Int, // minutes from midnight (0..1439)
-    val endMinutes: Int    // minutes from midnight (0..1439)
+@Entity(tableName = "curriculum_cache")
+data class CurriculumCacheEntity(
+    @PrimaryKey val cacheKey: String, // "${gradeKey}_${schoolTypeKey}"
+    val subjectsJson: String,
+    val examDatesSummary: String,
+    val verifiedOverview: String,
+    val dailyNote: String,
+    val sourcesText: String,
+    val lastSyncedAt: Long
 )
 
-@Entity(tableName = "subject_prefs")
-data class SubjectPrefEntity(
+@Entity(tableName = "memory_turns")
+data class MemoryTurnEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val name: String,
-    val difficulty: String, // EASY, MEDIUM, HARD
-    val isSelected: Boolean = true
+    val scope: String, // "TEACHER", "HOMEWORK", "EXAM"
+    val subject: String,
+    val role: String, // "USER" or "TUTOR"
+    val content: String,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "schedule_sessions")
-data class ScheduleSessionEntity(
+@Entity(tableName = "homework_history")
+data class HomeworkHistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val startTime: String,
-    val endTime: String,
-    val title: String,
-    val subjectName: String,
-    val difficulty: String,
-    val durationMinutes: Int,
-    val isBreak: Boolean,
-    val isCompleted: Boolean = false,
-    val sortOrder: Int = 0
+    val subject: String,
+    val mode: String, // "QUICK_ANSWERS" or "DETAILED_EXPLANATION"
+    val promptSummary: String,
+    val answersOnly: String,
+    val detailedExplanation: String,
+    val createdAt: Long = System.currentTimeMillis()
 )

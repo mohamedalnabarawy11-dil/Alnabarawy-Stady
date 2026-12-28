@@ -4,7 +4,6 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -45,45 +44,33 @@ interface AppDao {
     @Query("DELETE FROM flashcards WHERE id = :id")
     suspend fun deleteFlashcard(id: Long)
 
-    // Busy Slots
-    @Query("SELECT * FROM busy_slots ORDER BY startMinutes ASC")
-    fun observeBusySlots(): Flow<List<BusySlotEntity>>
+    // 24h Curriculum Cache
+    @Query("SELECT * FROM curriculum_cache WHERE cacheKey = :cacheKey LIMIT 1")
+    fun observeCurriculumCache(cacheKey: String): Flow<CurriculumCacheEntity?>
+
+    @Query("SELECT * FROM curriculum_cache WHERE cacheKey = :cacheKey LIMIT 1")
+    suspend fun getCurriculumCache(cacheKey: String): CurriculumCacheEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertBusySlot(slot: BusySlotEntity): Long
+    suspend fun upsertCurriculumCache(cache: CurriculumCacheEntity)
 
-    @Query("DELETE FROM busy_slots WHERE id = :id")
-    suspend fun deleteBusySlot(id: Long)
-
-    // Subjects
-    @Query("SELECT * FROM subject_prefs ORDER BY id ASC")
-    fun observeSubjects(): Flow<List<SubjectPrefEntity>>
-
-    @Query("SELECT COUNT(*) FROM subject_prefs")
-    suspend fun countSubjects(): Int
+    // Conversation Memory Cache
+    @Query("SELECT * FROM memory_turns WHERE scope = :scope ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecentMemory(scope: String, limit: Int = 8): List<MemoryTurnEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSubject(subject: SubjectPrefEntity): Long
+    suspend fun insertMemoryTurn(turn: MemoryTurnEntity)
+
+    @Query("DELETE FROM memory_turns WHERE scope = :scope")
+    suspend fun clearMemoryScope(scope: String)
+
+    // Homework History
+    @Query("SELECT * FROM homework_history ORDER BY createdAt DESC")
+    fun observeHomeworkHistory(): Flow<List<HomeworkHistoryEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSubjects(subjects: List<SubjectPrefEntity>)
+    suspend fun insertHomework(item: HomeworkHistoryEntity): Long
 
-    @Update
-    suspend fun updateSubject(subject: SubjectPrefEntity)
-
-    @Query("DELETE FROM subject_prefs WHERE id = :id")
-    suspend fun deleteSubject(id: Long)
-
-    // Schedule Sessions
-    @Query("SELECT * FROM schedule_sessions ORDER BY sortOrder ASC")
-    fun observeScheduleSessions(): Flow<List<ScheduleSessionEntity>>
-
-    @Query("DELETE FROM schedule_sessions")
-    suspend fun clearScheduleSessions()
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertScheduleSessions(sessions: List<ScheduleSessionEntity>)
-
-    @Query("UPDATE schedule_sessions SET isCompleted = :completed WHERE id = :id")
-    suspend fun updateSessionCompleted(id: Long, completed: Boolean)
+    @Query("DELETE FROM homework_history WHERE id = :id")
+    suspend fun deleteHomework(id: Long)
 }

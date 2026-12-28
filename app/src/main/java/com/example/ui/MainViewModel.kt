@@ -13,32 +13,44 @@ import com.example.data.ai.ExamQuestion
 import com.example.data.ai.ExamType
 import com.example.data.ai.GeminiStudyRepository
 import com.example.data.ai.GradedQuestionResult
+import com.example.data.ai.HomeworkMode
+import com.example.data.ai.HomeworkSolution
 import com.example.data.ai.LessonBreakdown
 import com.example.data.ai.StudentEvaluation
 import com.example.data.local.AppDatabase
-import com.example.data.local.BusySlotEntity
+import com.example.data.local.CurriculumCacheEntity
+import com.example.data.local.CurriculumCatalog
 import com.example.data.local.FlashcardEntity
+import com.example.data.local.HomeworkHistoryEntity
 import com.example.data.local.LessonEntity
+import com.example.data.local.MemoryTurnEntity
 import com.example.data.local.MistakeEntity
 import com.example.data.local.PreferencesManager
-import com.example.data.local.ScheduleSessionEntity
-import com.example.data.local.SubjectPrefEntity
 import com.example.data.local.UserPreferences
 import com.example.i18n.AppLanguage
 import com.example.i18n.MainSection
 import com.example.i18n.stringsFor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 
 private const val TAG = "MainViewModel"
+private const val MAX_ATTACHED_IMAGES = 6
+private const val CURRICULUM_TTL_MS = 24L * 60L * 60L * 1000L
+private const val STEP_DELIMITER = "\n|||\n"
 
 enum class ExamSubTab {
     CREATE_OR_TAKE,
@@ -47,8 +59,9 @@ enum class ExamSubTab {
 }
 
 data class TeacherUiState(
+    val selectedSubject: String = "",
     val lessonText: String = "",
-    val attachedBitmap: Bitmap? = null,
+    val attachedBitmaps: List<Bitmap> = emptyList(),
     val cramMode: Boolean = false,
     val isLoading: Boolean = false,
     val isRetrying: Boolean = false,
@@ -70,9 +83,10 @@ data class TeacherUiState(
 )
 
 data class ExamUiState(
+    val selectedSubject: String = "",
     val subTab: ExamSubTab = ExamSubTab.CREATE_OR_TAKE,
     val sourceText: String = "",
-    val attachedBitmap: Bitmap? = null,
+    val attachedBitmaps: List<Bitmap> = emptyList(),
     val examMode: ExamMode = ExamMode.FULL_EXAM,
     val examType: ExamType = ExamType.MIXED,
     val difficulty: ExamDifficulty = ExamDifficulty.MEDIUM,
@@ -97,15 +111,18 @@ data class ExamUiState(
     val isCheckingMistakeDrill: Boolean = false
 )
 
-data class ScheduleUiState(
-    val selectAllSubjects: Boolean = true,
-    val studyWindowStartMinutes: Int = 8 * 60, // 8:00 AM
-    val studyWindowEndMinutes: Int = 23 * 60,  // 11:00 PM
-    val isGenerating: Boolean = false,
+data class HomeworkUiState(
+    val selectedSubject: String = "",
+    val questionText: String = "",
+    val attachedBitmaps: List<Bitmap> = emptyList(),
+    val mode: HomeworkMode = HomeworkMode.DETAILED_EXPLANATION,
+    val isSolving: Boolean = false,
     val isRetrying: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val solution: HomeworkSolution? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = AppDatabase.getInstance(application).appDao()
     private val prefsManager = PreferencesManager(application)
@@ -118,11 +135,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showSplash = MutableStateFlow(true)
     val showSplash: StateFlow<Boolean> = _showSplash.asStateFlow()
 
-    private val _hasEnteredApp = MutableStateFlow(false)
-    val hasEnteredApp: StateFlow<Boolean> = _hasEnteredApp.asStateFlow()
+    private val _isEditingProfile = MutableStateFlow(false)
+    val isEditingProfile: StateFlow<Boolean> = _isEditingProfile.asStateFlow()
 
-    private val _currentSection = MutableStateFlow(MainSection.TEACHER_LESSON)
+    private val _currentSection = MutableStateFlow(MainSection.HOME_HUB)
     val currentSection: StateFlow<MainSection> = _currentSection.asStateFlow()
+
+    private val _isSyncingCurriculum = MutableStateFlow(false)
+    val isSyncingCurriculum: StateFlow<Boolean> = _isSyncingCurriculum.asStateFlow()
+
+    val curriculumCache: StateFlow<CurriculumCacheEntity?> = preferences
+        .map { "${it.gradeKey}_${it.schoolTypeKey}" }
+        .distinctUntilChanged()
+        .flatMapLatest { key -> dao.observeCurriculumCache(key) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val availableSubjects: StateFlow<List<String>> = combine(preferences, curriculumCache) { pref, cache ->
+        val cachedSubjects = cache?.subjectsJson?.let { json ->
+            try {
+                val arr = JSONArray(json)
+                (0 until arr.length()).map { arr.optString(it).trim() }.filter { it.isNotBlank() }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.orEmpty()
+        if (cachedSubjects.size >= 3) {
+            cachedSubjects
+        } else {
+            CurriculumCatalog.subjectsForGrade(pref.gradeKey, pref.schoolTypeKey)
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        CurriculumCatalog.subjectsForGrade("prep_2", "gov")
+    )
 
     private val _teacherState = MutableStateFlow(TeacherUiState())
     val teacherState: StateFlow<TeacherUiState> = _teacherState.asStateFlow()
@@ -130,8 +176,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _examState = MutableStateFlow(ExamUiState())
     val examState: StateFlow<ExamUiState> = _examState.asStateFlow()
 
-    private val _scheduleState = MutableStateFlow(ScheduleUiState())
-    val scheduleState: StateFlow<ScheduleUiState> = _scheduleState.asStateFlow()
+    private val _homeworkState = MutableStateFlow(HomeworkUiState())
+    val homeworkState: StateFlow<HomeworkUiState> = _homeworkState.asStateFlow()
 
     val savedLessons = dao.observeLessons()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -142,17 +188,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val flashcards = dao.observeFlashcards()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val busySlots = dao.observeBusySlots()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val subjects = dao.observeSubjects()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val scheduleSessions = dao.observeScheduleSessions()
+    val homeworkHistory = dao.observeHomeworkHistory()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var timerJob: Job? = null
     private var clarifyJob: Job? = null
+    private var syncJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -161,21 +202,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            seedDefaultSubjectsIfNeeded()
+            availableSubjects.collect { subjects ->
+                val defaultSubject = subjects.firstOrNull().orEmpty()
+                if (defaultSubject.isNotBlank()) {
+                    _teacherState.update {
+                        if (it.selectedSubject.isBlank() || it.selectedSubject !in subjects) {
+                            it.copy(selectedSubject = defaultSubject)
+                        } else it
+                    }
+                    _examState.update {
+                        if (it.selectedSubject.isBlank() || it.selectedSubject !in subjects) {
+                            it.copy(selectedSubject = defaultSubject)
+                        } else it
+                    }
+                    _homeworkState.update {
+                        if (it.selectedSubject.isBlank() || it.selectedSubject !in subjects) {
+                            it.copy(selectedSubject = defaultSubject)
+                        } else it
+                    }
+                }
+            }
         }
-    }
-
-    private suspend fun seedDefaultSubjectsIfNeeded() {
-        if (dao.countSubjects() == 0) {
-            dao.insertSubjects(
-                listOf(
-                    SubjectPrefEntity(name = "الرياضيات", difficulty = "HARD", isSelected = true),
-                    SubjectPrefEntity(name = "الفيزياء", difficulty = "HARD", isSelected = true),
-                    SubjectPrefEntity(name = "الكيمياء", difficulty = "MEDIUM", isSelected = true),
-                    SubjectPrefEntity(name = "اللغة العربية", difficulty = "MEDIUM", isSelected = true),
-                    SubjectPrefEntity(name = "اللغة الإنجليزية", difficulty = "EASY", isSelected = true)
-                )
-            )
+        viewModelScope.launch {
+            preferences
+                .map { Triple(it.isOnboarded, it.gradeKey, it.schoolTypeKey) }
+                .distinctUntilChanged()
+                .collect { (onboarded, _, _) ->
+                    if (onboarded) {
+                        syncCurriculumIfStale(force = false)
+                    }
+                }
         }
     }
 
@@ -183,12 +239,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showSplash.value = false
     }
 
-    fun enterAppFromGate() {
-        _hasEnteredApp.value = true
-    }
-
     fun selectSection(section: MainSection) {
         _currentSection.value = section
+    }
+
+    fun openEditProfile() {
+        _isEditingProfile.value = true
+    }
+
+    fun cancelEditProfile() {
+        if (preferences.value.isOnboarded) {
+            _isEditingProfile.value = false
+        }
+    }
+
+    fun saveStudentProfile(
+        name: String,
+        age: Int,
+        gradeKey: String,
+        schoolTypeKey: String
+    ) {
+        viewModelScope.launch {
+            val previousKey = "${preferences.value.gradeKey}_${preferences.value.schoolTypeKey}"
+            val newKey = "${gradeKey}_${schoolTypeKey}"
+            prefsManager.saveStudentProfile(name, age, gradeKey, schoolTypeKey)
+            _isEditingProfile.value = false
+            _currentSection.value = MainSection.HOME_HUB
+            if (previousKey != newKey) {
+                val freshSubjects = CurriculumCatalog.subjectsForGrade(gradeKey, schoolTypeKey)
+                val first = freshSubjects.firstOrNull().orEmpty()
+                _teacherState.update { it.copy(selectedSubject = first) }
+                _examState.update { it.copy(selectedSubject = first) }
+                _homeworkState.update { it.copy(selectedSubject = first) }
+            }
+            syncCurriculumIfStale(force = previousKey != newKey)
+        }
+    }
+
+    fun syncCurriculumIfStale(force: Boolean = false) {
+        val pref = preferences.value
+        if (!pref.isOnboarded) return
+        val cacheKey = "${pref.gradeKey}_${pref.schoolTypeKey}"
+
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            val existing = dao.getCurriculumCache(cacheKey)
+            val now = System.currentTimeMillis()
+            val isStale = existing == null || (now - existing.lastSyncedAt) >= CURRICULUM_TTL_MS
+            if (!force && !isStale) return@launch
+
+            _isSyncingCurriculum.value = true
+            try {
+                val result = aiRepo.syncCurriculum24h(
+                    profile = pref,
+                    lang = pref.language
+                )
+                val subjectsJson = JSONArray(result.subjects).toString()
+                dao.upsertCurriculumCache(
+                    CurriculumCacheEntity(
+                        cacheKey = cacheKey,
+                        subjectsJson = subjectsJson,
+                        examDatesSummary = result.examDatesSummary,
+                        verifiedOverview = result.verifiedOverview,
+                        dailyNote = result.dailyNote,
+                        sourcesText = result.sourcesText,
+                        lastSyncedAt = now
+                    )
+                )
+                prefsManager.setLastCurriculumSyncMs(now)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Curriculum 24h sync skipped/failed: ${e.message}")
+            } finally {
+                _isSyncingCurriculum.value = false
+            }
+        }
     }
 
     fun toggleLanguage() {
@@ -212,28 +338,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun loadMemoryContext(scope: String, limit: Int = 6): String {
+        val recent = dao.getRecentMemory(scope, limit).reversed()
+        if (recent.isEmpty()) return ""
+        return recent.joinToString("\n") { turn ->
+            val tag = if (turn.role == "USER") "Student" else "Tutor"
+            "[$tag - ${turn.subject}]: ${turn.content.take(360)}"
+        }
+    }
+
+    private suspend fun appendMemoryTurn(scope: String, subject: String, role: String, content: String) {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        dao.insertMemoryTurn(
+            MemoryTurnEntity(
+                scope = scope,
+                subject = subject,
+                role = role,
+                content = trimmed.take(900)
+            )
+        )
+    }
+
     // ==================== SECTION 1: TEACHER & LESSON ====================
+
+    fun setTeacherSubject(subject: String) {
+        _teacherState.update { it.copy(selectedSubject = subject, errorMessage = null) }
+    }
 
     fun updateLessonText(text: String) {
         _teacherState.update { it.copy(lessonText = text, errorMessage = null) }
     }
 
-    fun setTeacherBitmap(bitmap: Bitmap?) {
-        _teacherState.update { it.copy(attachedBitmap = bitmap, errorMessage = null) }
+    fun addTeacherBitmaps(newBitmaps: List<Bitmap>) {
+        if (newBitmaps.isEmpty()) return
+        _teacherState.update { state ->
+            state.copy(
+                attachedBitmaps = (state.attachedBitmaps + newBitmaps).take(MAX_ATTACHED_IMAGES),
+                errorMessage = null
+            )
+        }
+    }
+
+    fun removeTeacherBitmapAt(index: Int) {
+        _teacherState.update { state ->
+            state.copy(attachedBitmaps = state.attachedBitmaps.filterIndexed { i, _ -> i != index })
+        }
     }
 
     fun setCramMode(enabled: Boolean) {
         _teacherState.update { it.copy(cramMode = enabled) }
     }
 
+    fun clearTeacherMemory() {
+        viewModelScope.launch {
+            dao.clearMemoryScope("TEACHER")
+            _teacherState.update { it.copy(clarifyAnswer = "") }
+        }
+    }
+
     fun explainLesson() {
         val state = _teacherState.value
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
         val strings = stringsFor(lang)
-        if (state.lessonText.isBlank() && state.attachedBitmap == null) {
+        if (state.lessonText.isBlank() && state.attachedBitmaps.isEmpty()) {
             _teacherState.update { it.copy(errorMessage = strings.lessonContentRequired) }
             return
         }
+
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         viewModelScope.launch {
             _teacherState.update {
@@ -250,16 +424,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
+                val memoryCtx = loadMemoryContext("TEACHER")
                 val result = aiRepo.explainLesson(
+                    profile = pref,
+                    subjectName = activeSubject,
                     lessonText = state.lessonText,
-                    bitmap = state.attachedBitmap,
+                    bitmaps = state.attachedBitmaps,
                     cramMode = state.cramMode,
+                    memoryContext = memoryCtx,
                     lang = lang,
                     onRetrying = { _teacherState.update { it.copy(isRetrying = true) } }
                 )
                 val savedId = dao.insertLesson(
                     LessonEntity(
                         title = result.title,
+                        subject = activeSubject,
                         sourceText = state.lessonText.ifBlank { "[Image Lesson]" },
                         cramMode = state.cramMode,
                         simplifiedExplanation = result.simplifiedExplanation,
@@ -267,6 +446,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         importantQuestionsRadar = result.importantQuestionsRadar,
                         mustMemorize = result.mustMemorize
                     )
+                )
+                appendMemoryTurn(
+                    scope = "TEACHER",
+                    subject = activeSubject,
+                    role = "USER",
+                    content = state.lessonText.ifBlank { "Uploaded ${state.attachedBitmaps.size} lesson page(s)" }
+                )
+                appendMemoryTurn(
+                    scope = "TEACHER",
+                    subject = activeSubject,
+                    role = "TUTOR",
+                    content = "${result.title}: ${result.simplifiedExplanation.take(300)}"
                 )
                 _teacherState.update {
                     it.copy(
@@ -295,6 +486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _teacherState.update {
             it.copy(
                 activeLessonId = lesson.id,
+                selectedSubject = lesson.subject.ifBlank { it.selectedSubject },
                 lessonText = if (lesson.sourceText == "[Image Lesson]") "" else lesson.sourceText,
                 cramMode = lesson.cramMode,
                 breakdown = LessonBreakdown(
@@ -314,9 +506,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSavedLesson(id: Long) {
-        viewModelScope.launch {
-            dao.deleteLesson(id)
-        }
+        viewModelScope.launch { dao.deleteLesson(id) }
     }
 
     fun updateClarifyQuestion(text: String) {
@@ -328,7 +518,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val question = (customQuestion ?: state.clarifyQuestion).trim()
         val breakdown = state.breakdown ?: return
         if (question.isBlank()) return
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         clarifyJob?.cancel()
         clarifyJob = viewModelScope.launch {
@@ -346,9 +538,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine(breakdown.mustMemorize)
             }
             try {
-                aiRepo.clarifyLessonPointStream(contextText, question, lang).collect { partial ->
+                val memoryCtx = loadMemoryContext("TEACHER")
+                var finalAnswer = ""
+                aiRepo.clarifyLessonPointStream(
+                    profile = pref,
+                    subjectName = activeSubject,
+                    lessonContext = contextText,
+                    studentQuestion = question,
+                    memoryContext = memoryCtx,
+                    lang = lang
+                ).collect { partial ->
+                    finalAnswer = partial
                     _teacherState.update { it.copy(clarifyAnswer = partial) }
                 }
+                appendMemoryTurn("TEACHER", activeSubject, "USER", question)
+                appendMemoryTurn("TEACHER", activeSubject, "TUTOR", finalAnswer.take(350))
                 _teacherState.update { it.copy(isClarifying = false) }
             } catch (e: CancellationException) {
                 throw e
@@ -373,7 +577,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val breakdown = state.breakdown ?: return
         val input = state.studentExplanationInput.trim()
         if (input.isBlank()) return
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         viewModelScope.launch {
             _teacherState.update {
@@ -387,6 +593,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val contextText = "${breakdown.title}\n${breakdown.simplifiedExplanation}\n${breakdown.mustMemorize}"
             try {
                 val eval = aiRepo.evaluateStudentExplanation(
+                    profile = pref,
+                    subjectName = activeSubject,
                     lessonContext = contextText,
                     studentExplanation = input,
                     lang = lang,
@@ -417,7 +625,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun requestFollowUpPracticeDrill() {
         val state = _teacherState.value
         val breakdown = state.breakdown ?: return
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         viewModelScope.launch {
             _teacherState.update {
@@ -431,7 +641,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val contextText = "${breakdown.title}\n${breakdown.simplifiedExplanation}\n${breakdown.importantQuestionsRadar}\n${breakdown.mustMemorize}"
             try {
-                val q = aiRepo.generateQuickPracticeDrill(contextText, lang)
+                val q = aiRepo.generateQuickPracticeDrill(
+                    profile = pref,
+                    subjectName = activeSubject,
+                    lessonContext = contextText,
+                    lang = lang
+                )
                 _teacherState.update {
                     it.copy(isGeneratingDrill = false, drillQuestion = q)
                 }
@@ -456,16 +671,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkFollowUpDrill() {
         val state = _teacherState.value
         val q = state.drillQuestion ?: return
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
+
         viewModelScope.launch {
             _teacherState.update { it.copy(isCheckingDrill = true) }
             try {
-                val res = aiRepo.gradeSingleQuestion(q, state.drillAnswer, lang)
+                val res = aiRepo.gradeSingleQuestion(
+                    profile = pref,
+                    subjectName = activeSubject,
+                    question = q,
+                    studentAnswer = state.drillAnswer,
+                    lang = lang
+                )
                 if (!res.isCorrect) {
                     dao.insertMistakes(
                         listOf(
                             MistakeEntity(
-                                subject = state.breakdown?.title ?: "Lesson",
+                                subject = activeSubject.ifBlank { state.breakdown?.title ?: "Lesson" },
                                 question = q.questionText,
                                 studentAnswer = state.drillAnswer,
                                 correctAnswer = q.correctAnswer,
@@ -486,8 +710,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun markLessonAllGood() {
-        val lang = preferences.value.language
-        val strings = stringsFor(lang)
+        val strings = stringsFor(preferences.value.language)
         val id = _teacherState.value.activeLessonId
         viewModelScope.launch {
             if (id != null) {
@@ -501,6 +724,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ==================== SECTION 2: EXAM & RECITATION ====================
 
+    fun setExamSubject(subject: String) {
+        _examState.update { it.copy(selectedSubject = subject, errorMessage = null) }
+    }
+
     fun setExamSubTab(tab: ExamSubTab) {
         _examState.update { it.copy(subTab = tab, errorMessage = null) }
     }
@@ -509,8 +736,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _examState.update { it.copy(sourceText = text, errorMessage = null) }
     }
 
-    fun setExamBitmap(bitmap: Bitmap?) {
-        _examState.update { it.copy(attachedBitmap = bitmap, errorMessage = null) }
+    fun addExamBitmaps(newBitmaps: List<Bitmap>) {
+        if (newBitmaps.isEmpty()) return
+        _examState.update { state ->
+            state.copy(
+                attachedBitmaps = (state.attachedBitmaps + newBitmaps).take(MAX_ATTACHED_IMAGES),
+                errorMessage = null
+            )
+        }
+    }
+
+    fun removeExamBitmapAt(index: Int) {
+        _examState.update { state ->
+            state.copy(attachedBitmaps = state.attachedBitmaps.filterIndexed { i, _ -> i != index })
+        }
     }
 
     fun importLastLessonIntoExam() {
@@ -524,8 +763,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.trim()
         _examState.update {
             it.copy(
+                selectedSubject = tState.selectedSubject.ifBlank { it.selectedSubject },
                 sourceText = combined.ifBlank { tState.lessonText },
-                attachedBitmap = it.attachedBitmap ?: tState.attachedBitmap,
+                attachedBitmaps = if (it.attachedBitmaps.isEmpty()) tState.attachedBitmaps else it.attachedBitmaps,
                 errorMessage = null
             )
         }
@@ -540,12 +780,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun generateExam() {
         val state = _examState.value
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
         val strings = stringsFor(lang)
-        if (state.sourceText.isBlank() && state.attachedBitmap == null) {
+        if (state.sourceText.isBlank() && state.attachedBitmaps.isEmpty()) {
             _examState.update { it.copy(errorMessage = strings.examContentRequired) }
             return
         }
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         timerJob?.cancel()
         viewModelScope.launch {
@@ -565,8 +807,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 val questions = aiRepo.generateExam(
+                    profile = pref,
+                    subjectName = activeSubject,
                     sourceText = state.sourceText,
-                    bitmap = state.attachedBitmap,
+                    bitmaps = state.attachedBitmaps,
                     examType = state.examType,
                     difficulty = state.difficulty,
                     count = state.questionCount,
@@ -621,28 +865,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setExamAnswer(index: Int, answer: String) {
         _examState.update { state ->
+            // Strict paper lock after submission or recitation check
+            if (state.gradingReport != null) return@update state
+            if (state.examMode == ExamMode.QUESTION_BY_QUESTION && state.currentRecitationResult != null) {
+                return@update state
+            }
             val updated = state.studentAnswers.toMutableMap().apply { put(index, answer) }
             state.copy(studentAnswers = updated)
         }
     }
 
+    private fun formatAnswerForGrading(question: ExamQuestion, rawAnswer: String, lang: AppLanguage): String {
+        if (question.type != "STEPS" && question.stepPrompts.isEmpty()) return rawAnswer
+        val stepWord = if (lang == AppLanguage.AR) "خطوة" else "Step"
+        val parts = rawAnswer.split(STEP_DELIMITER)
+        return parts.mapIndexedNotNull { idx, value ->
+            val v = value.trim()
+            if (v.isEmpty()) null else {
+                val prompt = question.stepPrompts.getOrNull(idx).orEmpty()
+                if (prompt.isNotBlank()) "$stepWord ${idx + 1} ($prompt): $v" else "$stepWord ${idx + 1}: $v"
+            }
+        }.joinToString("\n")
+    }
+
     fun submitFullExam() {
         val state = _examState.value
-        if (state.questions.isEmpty() || state.isGrading) return
-        val lang = preferences.value.language
+        if (state.questions.isEmpty() || state.isGrading || state.gradingReport != null) return
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
         timerJob?.cancel()
+
+        val formattedAnswers = state.questions.associate { q ->
+            q.index to formatAnswerForGrading(q, state.studentAnswers[q.index].orEmpty(), lang)
+        }
 
         viewModelScope.launch {
             _examState.update { it.copy(isGrading = true, isRetrying = false, errorMessage = null) }
             try {
                 val report = aiRepo.gradeExam(
+                    profile = pref,
+                    subjectName = activeSubject,
                     questions = state.questions,
-                    studentAnswers = state.studentAnswers,
+                    studentAnswers = formattedAnswers,
                     totalGrade = state.totalGrade,
                     lang = lang,
                     onRetrying = { _examState.update { it.copy(isRetrying = true) } }
                 )
-                saveMistakesFromResults(state.questions, report.results, state.sourceText)
+                saveMistakesFromResults(state.questions, report.results, activeSubject.ifBlank { state.sourceText })
                 _examState.update {
                     it.copy(
                         isGrading = false,
@@ -668,13 +938,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkRecitationAnswer() {
         val state = _examState.value
         val question = state.questions.getOrNull(state.currentRecitationIndex) ?: return
-        val ans = state.studentAnswers[question.index].orEmpty()
-        val lang = preferences.value.language
+        if (state.currentRecitationResult != null || state.isGrading) return
+        val pref = preferences.value
+        val lang = pref.language
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
+        val ans = formatAnswerForGrading(question, state.studentAnswers[question.index].orEmpty(), lang)
 
         viewModelScope.launch {
             _examState.update { it.copy(isGrading = true, isRetrying = false, errorMessage = null) }
             try {
                 val result = aiRepo.gradeSingleQuestion(
+                    profile = pref,
+                    subjectName = activeSubject,
                     question = question,
                     studentAnswer = ans,
                     lang = lang,
@@ -682,7 +957,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ).copy(index = question.index)
 
                 if (!result.isCorrect) {
-                    saveMistakesFromResults(listOf(question), listOf(result), state.sourceText)
+                    saveMistakesFromResults(listOf(question), listOf(result), activeSubject.ifBlank { state.sourceText })
                 }
                 _examState.update {
                     it.copy(
@@ -738,9 +1013,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun saveMistakesFromResults(
         questions: List<ExamQuestion>,
         results: List<GradedQuestionResult>,
-        sourceHint: String
+        subjectLabel: String
     ) {
-        val label = sourceHint.lineSequence().firstOrNull()?.take(36).orEmpty().ifBlank { "General" }
+        val label = subjectLabel.lineSequence().firstOrNull()?.take(36).orEmpty().ifBlank { "General" }
         val toInsert = results.filter { !it.isCorrect }.mapNotNull { r ->
             val q = questions.firstOrNull { it.index == r.index } ?: return@mapNotNull null
             MistakeEntity(
@@ -773,7 +1048,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun submitMistakeDrill() {
         val state = _examState.value
         val m = state.drillMistake ?: return
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
         viewModelScope.launch {
             _examState.update { it.copy(isCheckingMistakeDrill = true) }
             try {
@@ -785,7 +1061,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     correctAnswer = m.correctAnswer,
                     explanation = m.explanation
                 )
-                val res = aiRepo.gradeSingleQuestion(q, state.drillMistakeAnswer, lang)
+                val res = aiRepo.gradeSingleQuestion(
+                    profile = pref,
+                    subjectName = m.subject,
+                    question = q,
+                    studentAnswer = state.drillMistakeAnswer,
+                    lang = lang
+                )
                 _examState.update { it.copy(isCheckingMistakeDrill = false, drillMistakeResult = res) }
             } catch (e: CancellationException) {
                 throw e
@@ -809,24 +1091,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun generateFlashcards() {
         val state = _examState.value
-        val lang = preferences.value.language
+        val pref = preferences.value
+        val lang = pref.language
         val strings = stringsFor(lang)
-        if (state.sourceText.isBlank() && state.attachedBitmap == null) {
+        if (state.sourceText.isBlank() && state.attachedBitmaps.isEmpty()) {
             _examState.update { it.copy(errorMessage = strings.examContentRequired) }
             return
         }
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         viewModelScope.launch {
             _examState.update { it.copy(isGenerating = true, isRetrying = false, errorMessage = null) }
             try {
                 val cards = aiRepo.generateFlashcards(
+                    profile = pref,
+                    subjectName = activeSubject,
                     sourceText = state.sourceText,
-                    bitmap = state.attachedBitmap,
+                    bitmaps = state.attachedBitmaps,
                     count = 8,
                     lang = lang,
                     onRetrying = { _examState.update { it.copy(isRetrying = true) } }
                 )
-                val title = state.sourceText.lineSequence().firstOrNull()?.take(32).orEmpty().ifBlank { "Flashcards" }
+                val title = activeSubject.ifBlank {
+                    state.sourceText.lineSequence().firstOrNull()?.take(32).orEmpty().ifBlank { "Flashcards" }
+                }
                 dao.insertFlashcards(
                     cards.map { c ->
                         FlashcardEntity(deckTitle = title, front = c.front, back = c.back)
@@ -862,128 +1150,135 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { dao.deleteFlashcard(id) }
     }
 
-    // ==================== SECTION 3: SMART SCHEDULE ====================
+    // ==================== SECTION 3: HOMEWORK SOLVER ====================
 
-    fun addBusySlot(label: String, startMinutes: Int, endMinutes: Int) {
-        viewModelScope.launch {
-            dao.insertBusySlot(
-                BusySlotEntity(
-                    label = label.trim(),
-                    startMinutes = startMinutes,
-                    endMinutes = endMinutes
-                )
+    fun setHomeworkSubject(subject: String) {
+        _homeworkState.update { it.copy(selectedSubject = subject, errorMessage = null) }
+    }
+
+    fun updateHomeworkText(text: String) {
+        _homeworkState.update { it.copy(questionText = text, errorMessage = null) }
+    }
+
+    fun addHomeworkBitmaps(newBitmaps: List<Bitmap>) {
+        if (newBitmaps.isEmpty()) return
+        _homeworkState.update { state ->
+            state.copy(
+                attachedBitmaps = (state.attachedBitmaps + newBitmaps).take(MAX_ATTACHED_IMAGES),
+                errorMessage = null
             )
         }
     }
 
-    fun deleteBusySlot(id: Long) {
-        viewModelScope.launch { dao.deleteBusySlot(id) }
-    }
-
-    fun toggleSelectAllSubjects(all: Boolean) {
-        _scheduleState.update { it.copy(selectAllSubjects = all, errorMessage = null) }
-        viewModelScope.launch {
-            subjects.value.forEach { subj ->
-                if (subj.isSelected != all) {
-                    dao.updateSubject(subj.copy(isSelected = all))
-                }
-            }
+    fun removeHomeworkBitmapAt(index: Int) {
+        _homeworkState.update { state ->
+            state.copy(attachedBitmaps = state.attachedBitmaps.filterIndexed { i, _ -> i != index })
         }
     }
 
-    fun toggleSubjectSelected(subject: SubjectPrefEntity) {
-        viewModelScope.launch {
-            val updated = subject.copy(isSelected = !subject.isSelected)
-            dao.updateSubject(updated)
-            val allSelectedNow = subjects.value.all { if (it.id == subject.id) updated.isSelected else it.isSelected }
-            _scheduleState.update { it.copy(selectAllSubjects = allSelectedNow, errorMessage = null) }
-        }
+    fun setHomeworkMode(mode: HomeworkMode) {
+        _homeworkState.update { it.copy(mode = mode) }
     }
 
-    fun updateSubjectDifficulty(subject: SubjectPrefEntity, difficulty: String) {
-        viewModelScope.launch {
-            dao.updateSubject(subject.copy(difficulty = difficulty))
-        }
-    }
-
-    fun addCustomSubject(name: String, difficulty: String) {
-        if (name.isBlank()) return
-        viewModelScope.launch {
-            dao.insertSubject(
-                SubjectPrefEntity(
-                    name = name.trim(),
-                    difficulty = difficulty,
-                    isSelected = true
-                )
-            )
-        }
-    }
-
-    fun deleteSubject(id: Long) {
-        viewModelScope.launch { dao.deleteSubject(id) }
-    }
-
-    fun updateStudyWindow(startMin: Int, endMin: Int) {
-        if (endMin <= startMin + 30) return
-        _scheduleState.update {
-            it.copy(studyWindowStartMinutes = startMin, studyWindowEndMinutes = endMin)
-        }
-    }
-
-    fun generateSmartSchedule() {
-        val state = _scheduleState.value
-        val lang = preferences.value.language
+    fun solveHomework() {
+        val state = _homeworkState.value
+        val pref = preferences.value
+        val lang = pref.language
         val strings = stringsFor(lang)
-        val activeSubjects = if (state.selectAllSubjects) {
-            subjects.value
-        } else {
-            subjects.value.filter { it.isSelected }
-        }
-
-        if (activeSubjects.isEmpty()) {
-            _scheduleState.update { it.copy(errorMessage = strings.selectAtLeastOneSubject) }
+        if (state.questionText.isBlank() && state.attachedBitmaps.isEmpty()) {
+            _homeworkState.update { it.copy(errorMessage = strings.homeworkContentRequired) }
             return
         }
+        val activeSubject = state.selectedSubject.ifBlank { availableSubjects.value.firstOrNull().orEmpty() }
 
         viewModelScope.launch {
-            _scheduleState.update { it.copy(isGenerating = true, isRetrying = false, errorMessage = null) }
-            try {
-                val generated = aiRepo.generateSmartSchedule(
-                    busySlots = busySlots.value,
-                    subjects = activeSubjects,
-                    windowStartMinutes = state.studyWindowStartMinutes,
-                    windowEndMinutes = state.studyWindowEndMinutes,
-                    lang = lang,
-                    onRetrying = { _scheduleState.update { it.copy(isRetrying = true) } }
+            _homeworkState.update {
+                it.copy(
+                    isSolving = true,
+                    isRetrying = false,
+                    errorMessage = null
                 )
-                dao.clearScheduleSessions()
-                dao.insertScheduleSessions(generated)
-                _scheduleState.update { it.copy(isGenerating = false, isRetrying = false) }
+            }
+            try {
+                val memoryCtx = loadMemoryContext("HOMEWORK", limit = 4)
+                val solution = aiRepo.solveHomework(
+                    profile = pref,
+                    subjectName = activeSubject,
+                    questionText = state.questionText,
+                    bitmaps = state.attachedBitmaps,
+                    mode = state.mode,
+                    memoryContext = memoryCtx,
+                    lang = lang,
+                    onRetrying = { _homeworkState.update { it.copy(isRetrying = true) } }
+                )
+                val summary = state.questionText.lineSequence().firstOrNull()?.take(54).orEmpty()
+                    .ifBlank {
+                        if (lang == AppLanguage.AR) "واجب بالصور (${state.attachedBitmaps.size})"
+                        else "Photo Homework (${state.attachedBitmaps.size})"
+                    }
+                dao.insertHomework(
+                    HomeworkHistoryEntity(
+                        subject = activeSubject,
+                        mode = state.mode.name,
+                        promptSummary = summary,
+                        answersOnly = solution.answersOnly,
+                        detailedExplanation = solution.detailedExplanation
+                    )
+                )
+                appendMemoryTurn("HOMEWORK", activeSubject, "USER", summary)
+                appendMemoryTurn("HOMEWORK", activeSubject, "TUTOR", solution.answersOnly.take(300))
+                _homeworkState.update {
+                    it.copy(
+                        isSolving = false,
+                        isRetrying = false,
+                        solution = solution
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "generateSmartSchedule failed", e)
-                _scheduleState.update {
+                Log.e(TAG, "solveHomework failed", e)
+                _homeworkState.update {
                     it.copy(
-                        isGenerating = false,
+                        isSolving = false,
                         isRetrying = false,
-                        errorMessage = e.localizedMessage ?: "Failed to build schedule."
+                        errorMessage = e.localizedMessage ?: "Failed to solve homework."
                     )
                 }
             }
         }
     }
 
-    fun toggleSessionCompleted(session: ScheduleSessionEntity) {
-        viewModelScope.launch {
-            dao.updateSessionCompleted(session.id, !session.isCompleted)
+    fun loadHomeworkHistory(item: HomeworkHistoryEntity) {
+        val parsedMode = try {
+            HomeworkMode.valueOf(item.mode)
+        } catch (_: Exception) {
+            HomeworkMode.DETAILED_EXPLANATION
         }
+        _homeworkState.update {
+            it.copy(
+                selectedSubject = item.subject.ifBlank { it.selectedSubject },
+                mode = parsedMode,
+                errorMessage = null,
+                solution = HomeworkSolution(
+                    answersOnly = item.answersOnly,
+                    detailedExplanation = item.detailedExplanation,
+                    subjectUsed = item.subject,
+                    mode = parsedMode
+                )
+            )
+        }
+    }
+
+    fun deleteHomeworkHistory(id: Long) {
+        viewModelScope.launch { dao.deleteHomework(id) }
     }
 
     override fun onCleared() {
         super.onCleared()
         timerJob?.cancel()
         clarifyJob?.cancel()
+        syncJob?.cancel()
         soundEngine.release()
     }
 }

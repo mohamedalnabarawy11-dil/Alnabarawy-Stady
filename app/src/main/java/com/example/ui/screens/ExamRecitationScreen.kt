@@ -74,16 +74,19 @@ import com.example.audio.SoundEngine
 import com.example.core.ImageUtils
 import com.example.data.ai.ExamDifficulty
 import com.example.data.ai.ExamMode
+import com.example.data.ai.ExamQuestion
 import com.example.data.ai.ExamType
 import com.example.data.local.FlashcardEntity
 import com.example.data.local.MistakeEntity
 import com.example.i18n.AppStrings
 import com.example.ui.ExamSubTab
 import com.example.ui.ExamUiState
-import com.example.ui.components.CameraCaptureModal
 import com.example.ui.components.LuxuryGoldButton
 import com.example.ui.components.LuxuryPressableBox
 import com.example.ui.components.LuxurySectionCard
+import com.example.ui.components.MultiImagePickerBar
+import com.example.ui.components.QuestionDiagramCard
+import com.example.ui.components.SubjectSelectorRow
 import com.example.ui.components.TeacherLoadingCard
 import com.example.ui.theme.LocalNabraawyColors
 
@@ -91,13 +94,16 @@ import com.example.ui.theme.LocalNabraawyColors
 @Composable
 fun ExamRecitationScreen(
     state: ExamUiState,
+    availableSubjects: List<String>,
     mistakes: List<MistakeEntity>,
     flashcards: List<FlashcardEntity>,
     strings: AppStrings,
     soundEngine: SoundEngine,
+    onSelectSubject: (String) -> Unit,
     onSubTabChange: (ExamSubTab) -> Unit,
     onSourceTextChange: (String) -> Unit,
-    onBitmapSelected: (Bitmap?) -> Unit,
+    onAddBitmaps: (List<Bitmap>) -> Unit,
+    onRemoveBitmapAt: (Int) -> Unit,
     onImportLastLesson: () -> Unit,
     onModeChange: (ExamMode) -> Unit,
     onTypeChange: (ExamType) -> Unit,
@@ -121,36 +127,9 @@ fun ExamRecitationScreen(
     onDeleteFlashcard: (Long) -> Unit
 ) {
     val palette = LocalNabraawyColors.current
-    val context = LocalContext.current
-    var showCamera by remember { mutableStateOf(false) }
 
     if (state.subTab != ExamSubTab.CREATE_OR_TAKE) {
         BackHandler { onSubTabChange(ExamSubTab.CREATE_OR_TAKE) }
-    }
-
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val bmp = ImageUtils.decodeUriToSafeBitmap(context, uri)
-            if (bmp != null) {
-                onBitmapSelected(bmp)
-            } else {
-                Toast.makeText(context, "Could not load selected image.", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    if (showCamera) {
-        CameraCaptureModal(
-            strings = strings,
-            soundEngine = soundEngine,
-            onCaptured = { bmp ->
-                onBitmapSelected(bmp)
-                showCamera = false
-            },
-            onDismiss = { showCamera = false }
-        )
     }
 
     LazyColumn(
@@ -216,68 +195,36 @@ fun ExamRecitationScreen(
                                 title = strings.examSubTabCreate,
                                 icon = Icons.Filled.Quiz
                             ) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    LuxuryGoldButton(
-                                        text = strings.cameraBtn,
-                                        icon = Icons.Filled.CameraAlt,
-                                        onClick = { showCamera = true },
-                                        soundEngine = soundEngine,
-                                        isPrimary = false
-                                    )
-                                    LuxuryGoldButton(
-                                        text = strings.galleryBtn,
-                                        icon = Icons.Filled.PhotoLibrary,
-                                        onClick = {
-                                            photoPickerLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        },
-                                        soundEngine = soundEngine,
-                                        isPrimary = false
-                                    )
-                                    LuxuryGoldButton(
-                                        text = strings.importLastLesson,
-                                        icon = Icons.Filled.FileDownload,
-                                        onClick = onImportLastLesson,
-                                        soundEngine = soundEngine,
-                                        isPrimary = false
-                                    )
-                                }
+                                SubjectSelectorRow(
+                                    subjects = availableSubjects,
+                                    selectedSubject = state.selectedSubject,
+                                    label = strings.subjectLabel,
+                                    hint = strings.autoSubjectMatchHint,
+                                    soundEngine = soundEngine,
+                                    onSelectSubject = onSelectSubject
+                                )
 
-                                if (state.attachedBitmap != null) {
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(150.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .border(1.dp, palette.goldBorder, RoundedCornerShape(14.dp))
-                                    ) {
-                                        Image(
-                                            bitmap = state.attachedBitmap.asImageBitmap(),
-                                            contentDescription = strings.cameraBtn,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                        IconButton(
-                                            onClick = {
-                                                soundEngine.playClick()
-                                                onBitmapSelected(null)
-                                            },
-                                            modifier = Modifier
-                                                .align(Alignment.TopEnd)
-                                                .padding(6.dp)
-                                                .size(38.dp)
-                                                .clip(CircleShape)
-                                                .background(palette.screenBg.copy(alpha = 0.85f))
-                                        ) {
-                                            Icon(Icons.Filled.Close, contentDescription = strings.removeImage, tint = palette.gold)
-                                        }
-                                    }
-                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                MultiImagePickerBar(
+                                    bitmaps = state.attachedBitmaps,
+                                    strings = strings,
+                                    soundEngine = soundEngine,
+                                    onAddBitmaps = onAddBitmaps,
+                                    onRemoveBitmapAt = onRemoveBitmapAt,
+                                    testTagPrefix = "exam"
+                                )
+
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                LuxuryGoldButton(
+                                    text = strings.importLastLesson,
+                                    icon = Icons.Filled.FileDownload,
+                                    onClick = onImportLastLesson,
+                                    soundEngine = soundEngine,
+                                    isPrimary = false,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
 
                                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -339,6 +286,7 @@ fun ExamRecitationScreen(
                                     listOf(
                                         ExamType.MCQ to strings.typeMcq,
                                         ExamType.TRUE_FALSE to strings.typeTrueFalse,
+                                        ExamType.STEPS to strings.typeSteps,
                                         ExamType.SHORT_ESSAY to strings.typeEssay,
                                         ExamType.MIXED to strings.typeMixed
                                     ).forEach { (type, label) ->
@@ -513,8 +461,13 @@ fun ExamRecitationScreen(
                                             style = MaterialTheme.typography.bodyLarge,
                                             color = palette.contrastWhiteText
                                         )
+                                        Text(
+                                            text = strings.paperLockedBadge,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = palette.goldDeep
+                                        )
                                         if (report.results.any { !it.isCorrect }) {
-                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Spacer(modifier = Modifier.height(6.dp))
                                             Text(
                                                 text = strings.savedToMistakeBank,
                                                 style = MaterialTheme.typography.labelMedium,
@@ -528,58 +481,20 @@ fun ExamRecitationScreen(
 
                         items(state.questions, key = { it.index }) { q ->
                             val graded = state.gradingReport?.results?.firstOrNull { it.index == q.index }
+                            val isLocked = state.gradingReport != null
                             Box(modifier = Modifier.widthIn(max = 760.dp)) {
                                 LuxurySectionCard(
                                     title = "${q.index + 1} / ${state.questions.size}",
                                     accentBorder = graded == null || graded.isCorrect
                                 ) {
-                                    Text(
-                                        text = q.questionText,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = palette.primaryText
+                                    QuestionAnswerBody(
+                                        question = q,
+                                        studentAnswer = state.studentAnswers[q.index].orEmpty(),
+                                        isLocked = isLocked,
+                                        strings = strings,
+                                        soundEngine = soundEngine,
+                                        onAnswerChange = { ans -> if (!isLocked) onAnswerChange(q.index, ans) }
                                     )
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    val selectedAnswer = state.studentAnswers[q.index].orEmpty()
-                                    if (q.options.isNotEmpty()) {
-                                        q.options.forEach { opt ->
-                                            val isSelected = selectedAnswer == opt
-                                            LuxuryPressableBox(
-                                                onClick = {
-                                                    if (state.gradingReport == null) onAnswerChange(q.index, opt)
-                                                },
-                                                soundEngine = soundEngine,
-                                                enabled = state.gradingReport == null,
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 4.dp)
-                                                    .background(
-                                                        if (isSelected) palette.gold.copy(alpha = 0.2f) else palette.elevatedCardBg,
-                                                        RoundedCornerShape(12.dp)
-                                                    )
-                                                    .border(
-                                                        1.dp,
-                                                        if (isSelected) palette.gold else palette.cardBorder,
-                                                        RoundedCornerShape(12.dp)
-                                                    )
-                                                    .padding(12.dp)
-                                            ) {
-                                                Text(
-                                                    text = opt,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    color = if (isSelected) palette.gold else palette.primaryText
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        OutlinedTextField(
-                                            value = selectedAnswer,
-                                            onValueChange = { if (state.gradingReport == null) onAnswerChange(q.index, it) },
-                                            enabled = state.gradingReport == null,
-                                            placeholder = { Text(strings.answerHint) },
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
 
                                     if (graded != null) {
                                         Spacer(modifier = Modifier.height(10.dp))
@@ -594,6 +509,14 @@ fun ExamRecitationScreen(
                                                     style = MaterialTheme.typography.labelLarge,
                                                     color = if (graded.isCorrect) palette.success else palette.error
                                                 )
+                                                if (graded.isLenientPass) {
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Text(
+                                                        text = strings.lenientNoteBadge,
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = palette.gold
+                                                    )
+                                                }
                                                 if (!graded.isCorrect) {
                                                     Text(
                                                         text = "${strings.correctAnswerLabel}: ${graded.correctAnswer}",
@@ -666,52 +589,16 @@ fun ExamRecitationScreen(
                                         title = "${state.currentRecitationIndex + 1} / ${state.questions.size}",
                                         icon = Icons.Filled.Quiz
                                     ) {
-                                        Text(
-                                            text = q.questionText,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = palette.primaryText
-                                        )
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        if (q.options.isNotEmpty()) {
-                                            q.options.forEach { opt ->
-                                                val isSel = selectedAnswer == opt
-                                                LuxuryPressableBox(
-                                                    onClick = {
-                                                        if (state.currentRecitationResult == null) onAnswerChange(q.index, opt)
-                                                    },
-                                                    soundEngine = soundEngine,
-                                                    enabled = state.currentRecitationResult == null,
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(vertical = 4.dp)
-                                                        .background(
-                                                            if (isSel) palette.gold.copy(alpha = 0.2f) else palette.elevatedCardBg,
-                                                            RoundedCornerShape(12.dp)
-                                                        )
-                                                        .border(
-                                                            1.dp,
-                                                            if (isSel) palette.gold else palette.cardBorder,
-                                                            RoundedCornerShape(12.dp)
-                                                        )
-                                                        .padding(12.dp)
-                                                ) {
-                                                    Text(
-                                                        text = opt,
-                                                        style = MaterialTheme.typography.bodyLarge,
-                                                        color = if (isSel) palette.gold else palette.primaryText
-                                                    )
-                                                }
+                                        QuestionAnswerBody(
+                                            question = q,
+                                            studentAnswer = selectedAnswer,
+                                            isLocked = state.currentRecitationResult != null,
+                                            strings = strings,
+                                            soundEngine = soundEngine,
+                                            onAnswerChange = { ans ->
+                                                if (state.currentRecitationResult == null) onAnswerChange(q.index, ans)
                                             }
-                                        } else {
-                                            OutlinedTextField(
-                                                value = selectedAnswer,
-                                                onValueChange = { if (state.currentRecitationResult == null) onAnswerChange(q.index, it) },
-                                                enabled = state.currentRecitationResult == null,
-                                                placeholder = { Text(strings.answerHint) },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
+                                        )
 
                                         Spacer(modifier = Modifier.height(14.dp))
 
@@ -1047,6 +934,191 @@ private fun FlipFlashcardItem(
                 text = strings.tapCardToFlip,
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.secondaryText
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuestionAnswerBody(
+    question: ExamQuestion,
+    studentAnswer: String,
+    isLocked: Boolean,
+    strings: AppStrings,
+    soundEngine: SoundEngine,
+    onAnswerChange: (String) -> Unit
+) {
+    val palette = LocalNabraawyColors.current
+    val diagram = question.diagram
+    if (diagram != null && diagram.diagramType != "NONE") {
+        QuestionDiagramCard(diagram = diagram)
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+
+    Text(
+        text = question.questionText,
+        style = MaterialTheme.typography.titleMedium,
+        color = palette.primaryText
+    )
+    Spacer(modifier = Modifier.height(10.dp))
+
+    when {
+        question.type == "TRUE_FALSE" && question.options.size == 2 -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                question.options.forEachIndexed { idx, opt ->
+                    val isSel = studentAnswer == opt
+                    val isTrueChoice = idx == 0
+                    val icon = if (isTrueChoice) Icons.Filled.Check else Icons.Filled.Close
+                    LuxuryPressableBox(
+                        onClick = { if (!isLocked) onAnswerChange(opt) },
+                        soundEngine = soundEngine,
+                        enabled = !isLocked,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(
+                                if (isSel) palette.gold.copy(alpha = 0.22f) else palette.elevatedCardBg,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .border(
+                                if (isSel) 1.6.dp else 1.dp,
+                                if (isSel) palette.gold else palette.cardBorder,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(vertical = 14.dp, horizontal = 12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = opt,
+                                tint = if (isSel) palette.gold else if (isTrueChoice) palette.success else palette.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = opt,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (isSel) palette.gold else palette.primaryText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        question.options.isNotEmpty() -> {
+            val badges = listOf("أ", "ب", "ج", "د")
+            question.options.forEachIndexed { idx, opt ->
+                val isSel = studentAnswer == opt
+                val badge = badges.getOrElse(idx) { "${idx + 1}" }
+                LuxuryPressableBox(
+                    onClick = { if (!isLocked) onAnswerChange(opt) },
+                    soundEngine = soundEngine,
+                    enabled = !isLocked,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .background(
+                            if (isSel) palette.gold.copy(alpha = 0.2f) else palette.elevatedCardBg,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (isSel) palette.gold else palette.cardBorder,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(if (isSel) palette.gold else palette.cardBg)
+                                .border(1.dp, palette.goldBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (isSel) palette.screenBg else palette.gold
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = opt,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (isSel) palette.gold else palette.primaryText
+                        )
+                    }
+                }
+            }
+        }
+
+        question.type == "STEPS" || question.stepPrompts.isNotEmpty() -> {
+            val prompts = if (question.stepPrompts.isNotEmpty()) {
+                question.stepPrompts
+            } else {
+                listOf("${strings.stepPrefix} 1", "${strings.stepPrefix} 2", "${strings.stepPrefix} 3")
+            }
+            val delimiter = "\n|||\n"
+            val parts = remember(studentAnswer, prompts.size) {
+                val split = studentAnswer.split(delimiter)
+                List(prompts.size) { i -> split.getOrElse(i) { "" } }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                prompts.forEachIndexed { idx, stepLabel ->
+                    OutlinedTextField(
+                        value = parts[idx],
+                        onValueChange = { updated ->
+                            if (!isLocked) {
+                                val next = parts.toMutableList().apply { set(idx, updated) }
+                                onAnswerChange(next.joinToString(delimiter))
+                            }
+                        },
+                        enabled = !isLocked,
+                        label = { Text("${strings.stepPrefix} ${idx + 1}: $stepLabel") },
+                        singleLine = false,
+                        maxLines = 3,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.gold,
+                            unfocusedBorderColor = palette.cardBorder,
+                            focusedTextColor = palette.primaryText,
+                            unfocusedTextColor = palette.primaryText,
+                            cursorColor = palette.gold
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        else -> {
+            OutlinedTextField(
+                value = studentAnswer,
+                onValueChange = { if (!isLocked) onAnswerChange(it) },
+                enabled = !isLocked,
+                placeholder = { Text(strings.answerHint) },
+                minLines = 2,
+                maxLines = 5,
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = palette.gold,
+                    unfocusedBorderColor = palette.cardBorder,
+                    focusedTextColor = palette.primaryText,
+                    unfocusedTextColor = palette.primaryText,
+                    cursorColor = palette.gold
+                ),
+                modifier = Modifier.fillMaxWidth()
             )
         }
     }

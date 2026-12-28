@@ -72,10 +72,11 @@ import com.example.core.ImageUtils
 import com.example.data.local.LessonEntity
 import com.example.i18n.AppStrings
 import com.example.ui.TeacherUiState
-import com.example.ui.components.CameraCaptureModal
 import com.example.ui.components.LuxuryGoldButton
 import com.example.ui.components.LuxuryPressableBox
 import com.example.ui.components.LuxurySectionCard
+import com.example.ui.components.MultiImagePickerBar
+import com.example.ui.components.SubjectSelectorRow
 import com.example.ui.components.TeacherLoadingCard
 import com.example.ui.theme.LocalNabraawyColors
 
@@ -83,12 +84,16 @@ import com.example.ui.theme.LocalNabraawyColors
 @Composable
 fun TeacherLessonScreen(
     state: TeacherUiState,
+    availableSubjects: List<String>,
     savedLessons: List<LessonEntity>,
     strings: AppStrings,
     soundEngine: SoundEngine,
+    onSelectSubject: (String) -> Unit,
     onLessonTextChange: (String) -> Unit,
-    onBitmapSelected: (Bitmap?) -> Unit,
+    onAddBitmaps: (List<Bitmap>) -> Unit,
+    onRemoveBitmapAt: (Int) -> Unit,
     onCramModeChange: (Boolean) -> Unit,
+    onClearMemory: () -> Unit,
     onExplainLesson: () -> Unit,
     onClarifyQuestionChange: (String) -> Unit,
     onAskClarify: (String?) -> Unit,
@@ -102,33 +107,6 @@ fun TeacherLessonScreen(
     onDeleteSavedLesson: (Long) -> Unit
 ) {
     val palette = LocalNabraawyColors.current
-    val context = LocalContext.current
-    var showCamera by remember { mutableStateOf(false) }
-
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val bmp = ImageUtils.decodeUriToSafeBitmap(context, uri)
-            if (bmp != null) {
-                onBitmapSelected(bmp)
-            } else {
-                Toast.makeText(context, "Could not load selected image.", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    if (showCamera) {
-        CameraCaptureModal(
-            strings = strings,
-            soundEngine = soundEngine,
-            onCaptured = { bmp ->
-                onBitmapSelected(bmp)
-                showCamera = false
-            },
-            onDismiss = { showCamera = false }
-        )
-    }
 
     LazyColumn(
         modifier = Modifier
@@ -145,69 +123,60 @@ fun TeacherLessonScreen(
                     title = strings.tabTeacher,
                     icon = Icons.Filled.School
                 ) {
+                    SubjectSelectorRow(
+                        subjects = availableSubjects,
+                        selectedSubject = state.selectedSubject,
+                        label = strings.subjectLabel,
+                        hint = strings.autoSubjectMatchHint,
+                        soundEngine = soundEngine,
+                        onSelectSubject = onSelectSubject
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Session Memory Status
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LuxuryGoldButton(
-                            text = strings.cameraBtn,
-                            icon = Icons.Filled.CameraAlt,
-                            onClick = { showCamera = true },
-                            soundEngine = soundEngine,
-                            isPrimary = false,
-                            testTagName = "teacher_camera_button",
-                            modifier = Modifier.weight(1f)
-                        )
-                        LuxuryGoldButton(
-                            text = strings.galleryBtn,
-                            icon = Icons.Filled.PhotoLibrary,
-                            onClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
-                            soundEngine = soundEngine,
-                            isPrimary = false,
-                            testTagName = "teacher_gallery_button",
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    if (state.attachedBitmap != null) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(160.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .border(1.dp, palette.goldBorder, RoundedCornerShape(16.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.gold.copy(alpha = 0.14f)
                         ) {
-                            Image(
-                                bitmap = state.attachedBitmap.asImageBitmap(),
-                                contentDescription = strings.cameraBtn,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                            Text(
+                                text = "● ${strings.memoryActiveBadge}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.gold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
-                            IconButton(
-                                onClick = {
-                                    soundEngine.playClick()
-                                    onBitmapSelected(null)
-                                },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(8.dp)
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.screenBg.copy(alpha = 0.85f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = strings.removeImage,
-                                    tint = palette.gold
-                                )
-                            }
+                        }
+                        LuxuryPressableBox(
+                            onClick = onClearMemory,
+                            soundEngine = soundEngine,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .border(1.dp, palette.cardBorder, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = strings.clearMemoryBtn,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.secondaryText
+                            )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    MultiImagePickerBar(
+                        bitmaps = state.attachedBitmaps,
+                        strings = strings,
+                        soundEngine = soundEngine,
+                        onAddBitmaps = onAddBitmaps,
+                        onRemoveBitmapAt = onRemoveBitmapAt,
+                        testTagPrefix = "teacher"
+                    )
 
                     Spacer(modifier = Modifier.height(12.dp))
 

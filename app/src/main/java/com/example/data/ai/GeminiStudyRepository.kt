@@ -4,9 +4,9 @@ import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
 import com.example.BuildConfig
-import com.example.data.local.BusySlotEntity
-import com.example.data.local.ScheduleSessionEntity
-import com.example.data.local.SubjectPrefEntity
+import com.example.core.DateUtils
+import com.example.data.local.CurriculumCatalog
+import com.example.data.local.UserPreferences
 import com.example.i18n.AppLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,9 +34,9 @@ import kotlin.math.roundToInt
 private const val TAG = "GeminiStudyRepository"
 private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 private val MODELS_FALLBACK = listOf(
-    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.8-flash"
+    "gemini-3.5-flash-lite"
 )
 
 class GeminiStudyRepository {
@@ -53,17 +53,17 @@ class GeminiStudyRepository {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(ipv4FirstDns)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(35, TimeUnit.SECONDS)
             .build()
     }
 
     private fun requireApiKey(): String {
         val key = BuildConfig.GEMINI_API_KEY.trim()
         if (key.isEmpty() || key == "MY_GEMINI_API_KEY") {
-            throw IllegalStateException("Gemini API key is not configured in BuildConfig.")
+            throw IllegalStateException("AI service key is not configured in this build.")
         }
         return key
     }
@@ -82,7 +82,7 @@ class GeminiStudyRepository {
         }
 
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 75, stream)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 76, stream)
         if (scaled !== bitmap) {
             scaled.recycle()
         }
@@ -91,19 +91,20 @@ class GeminiStudyRepository {
 
     private fun buildRequestJson(
         prompt: String,
-        precomputedBase64: String? = null,
+        precomputedBase64Images: List<String> = emptyList(),
         responseSchema: JSONObject? = null,
         thinkingLevel: String? = null,
-        maxOutputTokens: Int = 1800
+        maxOutputTokens: Int = 2200,
+        enableGoogleSearch: Boolean = false
     ): JSONObject {
         val parts = JSONArray()
-        if (precomputedBase64 != null) {
+        for (b64 in precomputedBase64Images) {
             parts.put(
                 JSONObject().put(
                     "inline_data",
                     JSONObject()
                         .put("mime_type", "image/jpeg")
-                        .put("data", precomputedBase64)
+                        .put("data", b64)
                 )
             )
         }
@@ -114,9 +115,16 @@ class GeminiStudyRepository {
             JSONArray().put(JSONObject().put("parts", parts))
         )
 
+        if (enableGoogleSearch) {
+            body.put(
+                "tools",
+                JSONArray().put(JSONObject().put("google_search", JSONObject()))
+            )
+        }
+
         val genConfig = JSONObject()
             .put("maxOutputTokens", maxOutputTokens)
-        if (responseSchema != null) {
+        if (responseSchema != null && !enableGoogleSearch) {
             genConfig
                 .put("responseMimeType", "application/json")
                 .put("responseSchema", responseSchema)
@@ -136,47 +144,88 @@ class GeminiStudyRepository {
     private fun cleanJsonIfNeeded(text: String, expectJson: Boolean): String {
         if (!expectJson) return text
         val trimmed = text.trim()
-        if (!trimmed.startsWith("```")) return trimmed
-        return trimmed
-            .removePrefix("```json")
-            .removePrefix("```JSON")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
+        val unwrapped = if (trimmed.startsWith("```")) {
+            trimmed
+                .removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        } else {
+            trimmed
+        }
+        val firstBrace = unwrapped.indexOf('{')
+        val lastBrace = unwrapped.lastIndexOf('}')
+        return if (firstBrace >= 0 && lastBrace > firstBrace) {
+            unwrapped.substring(firstBrace, lastBrace + 1)
+        } else {
+            unwrapped
+        }
     }
 
-    private suspend fun callGenerateContent(
+    private data class RawApiResult(
+        val text: String,
+        val groundingSources: String = ""
+    )
+
+    private fun extractGroundingSources(rawBody: String): String {
+        return try {
+            val root = JSONObject(rawBody)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+            val meta = candidates.getJSONObject(0).optJSONObject("groundingMetadata") ?: return ""
+            val chunks = meta.optJSONArray("groundingChunks") ?: return ""
+            val titles = mutableListOf<String>()
+            for (i in 0 until min(chunks.length(), 4)) {
+                val web = chunks.getJSONObject(i).optJSONObject("web")
+                val title = web?.optString("title").orEmpty()
+                if (title.isNotBlank() && title !in titles) titles.add(title)
+            }
+            titles.joinToString(" • ")
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private suspend fun callGenerateContentWithMeta(
         prompt: String,
-        bitmap: Bitmap? = null,
+        bitmaps: List<Bitmap> = emptyList(),
         responseSchema: JSONObject? = null,
-        thinkingLevel: String? = "minimal",
-        timeoutMs: Long = 22_000L,
+        thinkingLevel: String? = "low",
+        maxOutputTokens: Int = 2200,
+        enableGoogleSearch: Boolean = false,
+        timeoutMs: Long = 32_000L,
         onRetrying: (() -> Unit)? = null
-    ): String {
+    ): RawApiResult {
         val apiKey = requireApiKey()
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        val imageBase64 = if (bitmap != null) {
-            withContext(Dispatchers.Default) { prepareBitmapBase64(bitmap) }
+        val base64List = if (bitmaps.isNotEmpty()) {
+            withContext(Dispatchers.Default) {
+                bitmaps.take(6).map { prepareBitmapBase64(it) }
+            }
         } else {
-            null
+            emptyList()
         }
 
         var lastError: Exception? = null
 
         for ((modelIdx, modelId) in MODELS_FALLBACK.withIndex()) {
             var useThinking = thinkingLevel != null && !modelId.contains("lite")
+            var useSearch = enableGoogleSearch
             var attempt = 0
             while (attempt < 2) {
                 attempt++
                 try {
                     val activeThinking = if (useThinking) thinkingLevel else null
-                    return withTimeout(timeoutMs) {
+                    val result = withTimeout(timeoutMs) {
                         withContext(Dispatchers.IO) {
                             val payload = buildRequestJson(
                                 prompt = prompt,
-                                precomputedBase64 = imageBase64,
+                                precomputedBase64Images = base64List,
                                 responseSchema = responseSchema,
-                                thinkingLevel = activeThinking
+                                thinkingLevel = activeThinking,
+                                maxOutputTokens = maxOutputTokens,
+                                enableGoogleSearch = useSearch
                             ).toString()
                             val request = Request.Builder()
                                 .url("$BASE_URL/$modelId:generateContent")
@@ -193,25 +242,34 @@ class GeminiStudyRepository {
                                 }
                                 val text = extractCandidateText(rawBody)
                                     ?: throw IOException("Empty response from Gemini.")
-                                cleanJsonIfNeeded(text, responseSchema != null)
+                                val sources = if (useSearch) extractGroundingSources(rawBody) else ""
+                                RawApiResult(
+                                    text = cleanJsonIfNeeded(text, responseSchema != null),
+                                    groundingSources = sources
+                                )
                             }
                         }
                     }
+                    return result
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     lastError = e
-                    Log.w(TAG, "Direct Gemini call ($modelId, attempt $attempt) failed: ${e.message}")
+                    Log.w(TAG, "Gemini call ($modelId, attempt $attempt, search=$useSearch) failed: ${e.message}")
                     if (e is HttpStatusException && e.statusCode == 400 && useThinking) {
                         useThinking = false
                         attempt--
                         continue
                     }
-                    // Retry same model quickly ONLY on 429/503; fail fast on timeouts/other errors to next model.
+                    if (e is HttpStatusException && e.statusCode == 400 && useSearch) {
+                        useSearch = false
+                        attempt--
+                        continue
+                    }
                     val transientRateOrBusy = e is HttpStatusException && e.statusCode in listOf(429, 503)
                     if (transientRateOrBusy && attempt < 2) {
                         onRetrying?.invoke()
-                        delay(450L)
+                        delay(500L)
                     } else {
                         if (modelIdx < MODELS_FALLBACK.lastIndex) {
                             onRetrying?.invoke()
@@ -223,6 +281,26 @@ class GeminiStudyRepository {
         }
         throw lastError ?: IllegalStateException("AI request failed after retries.")
     }
+
+    private suspend fun callGenerateContent(
+        prompt: String,
+        bitmaps: List<Bitmap> = emptyList(),
+        responseSchema: JSONObject? = null,
+        thinkingLevel: String? = "low",
+        maxOutputTokens: Int = 2200,
+        enableGoogleSearch: Boolean = false,
+        timeoutMs: Long = 32_000L,
+        onRetrying: (() -> Unit)? = null
+    ): String = callGenerateContentWithMeta(
+        prompt = prompt,
+        bitmaps = bitmaps,
+        responseSchema = responseSchema,
+        thinkingLevel = thinkingLevel,
+        maxOutputTokens = maxOutputTokens,
+        enableGoogleSearch = enableGoogleSearch,
+        timeoutMs = timeoutMs,
+        onRetrying = onRetrying
+    ).text
 
     private fun extractApiError(rawBody: String, code: Int): String {
         return try {
@@ -250,46 +328,129 @@ class GeminiStudyRepository {
         return sb.toString().takeIf { it.isNotBlank() }
     }
 
-    private fun languageInstruction(lang: AppLanguage): String = when (lang) {
-        AppLanguage.AR ->
-            "Respond in clear, warm, encouraging Arabic using the 'الأستاذ الشاطر' (smart, supportive master tutor) persona. Use crisp bullet points and clean formatting without raw markdown clutter."
-        AppLanguage.EN ->
-            "Respond in clear, warm, encouraging English using a supportive master tutor persona. Use crisp bullet points and clean formatting without raw markdown clutter."
+    private fun studySystemHeader(
+        profile: UserPreferences,
+        subjectName: String,
+        lang: AppLanguage,
+        memoryContext: String = ""
+    ): String {
+        val gradeLabel = CurriculumCatalog.gradeLabel(profile.gradeKey, AppLanguage.AR)
+        val schoolTrack = CurriculumCatalog.schoolTypeLabel(profile.schoolTypeKey, AppLanguage.AR)
+        val dates = DateUtils.currentDualDate(AppLanguage.AR)
+        val studentLabel = profile.studentName.ifBlank { if (lang == AppLanguage.AR) "الطالب" else "Student" }
+        val subjectRule = CurriculumCatalog.subjectLanguageRule(subjectName, profile.schoolTypeKey)
+
+        return buildString {
+            appendLine("STRICT DOMAIN LOCK: You are 'النبراوي للدراسة' (Nabraawy Study), an academic master tutor built EXCLUSIVELY for studying and school exam preparation.")
+            appendLine("If the student asks about non-academic topics (gaming, gossip, entertainment, unrelated chat), politely decline and steer them back to studying.")
+            appendLine("STUDENT PROFILE: Name=$studentLabel | Age=${profile.studentAge} | Grade=$gradeLabel (Egypt) | Track=$schoolTrack | Today=${dates.gregorian} / ${dates.hijri}")
+            if (subjectName.isNotBlank()) {
+                appendLine("ACTIVE SUBJECT: $subjectName")
+            }
+            appendLine(subjectRule)
+            appendLine("ACCURACY RULE: Base explanations strictly on verified curriculum facts and trusted scholarly consensus. Never guess uncertain facts.")
+            if (memoryContext.isNotBlank()) {
+                appendLine("\nSESSION MEMORY (respect previous instructions & preferences from the student):\n$memoryContext")
+            }
+        }
+    }
+
+    /**
+     * Searches the web (Google Search grounding) every 24h to gather accurate grade curriculum subjects,
+     * verified scholar/textbook overview, and upcoming practical/midterm/final/monthly exam schedule.
+     */
+    suspend fun syncCurriculum24h(
+        profile: UserPreferences,
+        lang: AppLanguage,
+        onRetrying: () -> Unit = {}
+    ): CurriculumSyncResult {
+        val gradeAr = CurriculumCatalog.gradeLabel(profile.gradeKey, AppLanguage.AR)
+        val trackAr = CurriculumCatalog.schoolTypeLabel(profile.schoolTypeKey, AppLanguage.AR)
+        val dates = DateUtils.currentDualDate(AppLanguage.AR)
+        val defaultSubjects = CurriculumCatalog.subjectsForGrade(profile.gradeKey, profile.schoolTypeKey)
+
+        val prompt = buildString {
+            appendLine("ابحث وتحقق بدقة من المنهج المصري الرسمي الحالي (${dates.gregorian} / ${dates.hijri}) لـ:")
+            appendLine("الصف: $gradeAr | نوع التعليم: $trackAr")
+            appendLine("أرجع JSON فقط بالشكل التالي بدون أي نص إضافي:")
+            appendLine("""{"subjects":["..."],"examDatesSummary":"...","verifiedOverview":"...","dailyNote":"..."}""")
+            appendLine("في examDatesSummary: اذكر مواعيد امتحانات الشهر والامتحان العملي وامتحان نصف العام أو آخر العام الأقرب حسب التاريخ الحالي (${dates.gregorian}).")
+            appendLine("في verifiedOverview: اذكر ملخصاً موثقاً ومختصراً لأهم المصادر المعتمدة وعلماء المادة/الوزارة لهذا الصف.")
+            appendLine("في dailyNote: اكتب هدفاً يومياً عملياً ومشجعاً للمذاكرة مناسب لعمر ${profile.studentAge} سنة.")
+            if (lang == AppLanguage.EN) {
+                appendLine("Write examDatesSummary, verifiedOverview, and dailyNote in English.")
+            }
+        }
+
+        val res = callGenerateContentWithMeta(
+            prompt = prompt,
+            thinkingLevel = "minimal",
+            maxOutputTokens = 1000,
+            enableGoogleSearch = true,
+            timeoutMs = 20_000L,
+            onRetrying = onRetrying
+        )
+
+        val parsed = try {
+            JSONObject(res.text)
+        } catch (_: Exception) {
+            null
+        }
+
+        val subjectsList = mutableListOf<String>()
+        val subjArr = parsed?.optJSONArray("subjects")
+        if (subjArr != null) {
+            for (i in 0 until subjArr.length()) {
+                val s = subjArr.optString(i).trim()
+                if (s.isNotBlank()) subjectsList.add(s)
+            }
+        }
+        val finalSubjects = if (subjectsList.size >= 3) subjectsList else defaultSubjects
+
+        return CurriculumSyncResult(
+            subjects = finalSubjects,
+            examDatesSummary = parsed?.optString("examDatesSummary")
+                ?.takeIf { it.isNotBlank() }
+                ?: DateUtils.currentTermHint(lang),
+            verifiedOverview = parsed?.optString("verifiedOverview")
+                ?.takeIf { it.isNotBlank() }
+                ?: if (lang == AppLanguage.AR) "متوافق مع المنهج الرسمي المعتمد لصف $gradeAr ($trackAr)." else "Aligned with official $gradeAr ($trackAr) curriculum.",
+            dailyNote = parsed?.optString("dailyNote")
+                ?.takeIf { it.isNotBlank() }
+                ?: CurriculumCatalog.dailyStudyTip(lang),
+            sourcesText = res.groundingSources
+        )
     }
 
     suspend fun explainLesson(
+        profile: UserPreferences,
+        subjectName: String,
         lessonText: String?,
-        bitmap: Bitmap?,
+        bitmaps: List<Bitmap>,
         cramMode: Boolean,
+        memoryContext: String,
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): LessonBreakdown {
         val modePrompt = if (cramMode) {
-            if (lang == AppLanguage.AR) {
-                "المطلوب تفعيل 'وضع الزنقة': ركّز على الخلاصة السريعة، القوانين المباشرة، الأخطاء الشائعة التي يقع فيها الطلاب في الامتحان، ونقاط الحل السريع بأقصر وأوضح عبارة."
-            } else {
-                "CRAM MODE ACTIVE: Deliver ultra-focused high-yield takeaways, rapid shortcuts, exam traps, and must-know bullets in concise form."
-            }
+            "CRAM MODE ACTIVE ('وضع الزنقة'): Deliver ultra-focused high-yield takeaways, rapid shortcuts, exam traps, and must-know bullets quickly."
         } else {
-            if (lang == AppLanguage.AR) {
-                "قدّم شرحاً وافياً ومبسطاً خطوة بخطوة يبني الفهم العميق أولاً ثم يفصل الحفظ بوضوح."
-            } else {
-                "Provide a thorough, crystal-clear step-by-step explanation that builds deep understanding first, keeping rote memorization strictly separated."
-            }
+            "Provide a thorough, crystal-clear step-by-step explanation tailored strictly to the student's grade level, separating understanding from rote memorization."
         }
 
         val prompt = buildString {
-            appendLine(languageInstruction(lang))
+            appendLine(studySystemHeader(profile, subjectName, lang, memoryContext))
             appendLine(modePrompt)
-            appendLine("Read the lesson content (text and/or attached page image) carefully.")
-            appendLine("Strictly separate:")
-            appendLine("1) simplifiedExplanation: friendly, clear conceptual explanation.")
-            appendLine("2) outsideConnections: links to real life, practical applications, or broader topics outside the lesson.")
-            appendLine("3) importantQuestionsRadar: likely exam questions, tricky variations, and teacher alerts.")
-            appendLine("4) mustMemorize: ONLY exact definitions, formulas, dates, or terms to memorize verbatim.")
-            appendLine("Keep each section crisp, high-impact, and scannable (4 to 7 focused bullet points per section) without unnecessary filler.")
+            appendLine("Read ALL attached lesson images and text carefully. Follow any custom student instructions embedded in the text.")
+            appendLine("If a detail isn't in the provided page, verify it accurately using established textbook/scholar knowledge before explaining.")
+            appendLine("Strictly separate into JSON:")
+            appendLine("1) title")
+            appendLine("2) simplifiedExplanation")
+            appendLine("3) outsideConnections")
+            appendLine("4) importantQuestionsRadar")
+            appendLine("5) mustMemorize")
             if (!lessonText.isNullOrBlank()) {
-                appendLine("\nLesson Text:\n$lessonText")
+                appendLine("\nLesson Text & Student Instructions:\n$lessonText")
             }
         }
 
@@ -311,15 +472,16 @@ class GeminiStudyRepository {
 
         val raw = callGenerateContent(
             prompt = prompt,
-            bitmap = bitmap,
+            bitmaps = bitmaps,
             responseSchema = schema,
             thinkingLevel = if (cramMode) "minimal" else "low",
+            maxOutputTokens = 2600,
             onRetrying = onRetrying
         )
 
         val json = JSONObject(raw)
         return LessonBreakdown(
-            title = json.optString("title").ifBlank { if (lang == AppLanguage.AR) "شرح الدرس" else "Lesson Breakdown" },
+            title = json.optString("title").ifBlank { subjectName.ifBlank { if (lang == AppLanguage.AR) "شرح الدرس" else "Lesson Breakdown" } },
             simplifiedExplanation = json.optString("simplifiedExplanation"),
             outsideConnections = json.optString("outsideConnections"),
             importantQuestionsRadar = json.optString("importantQuestionsRadar"),
@@ -328,14 +490,17 @@ class GeminiStudyRepository {
     }
 
     fun clarifyLessonPointStream(
+        profile: UserPreferences,
+        subjectName: String,
         lessonContext: String,
         studentQuestion: String,
+        memoryContext: String,
         lang: AppLanguage
     ): Flow<String> = flow {
         val apiKey = requireApiKey()
         val prompt = buildString {
-            appendLine(languageInstruction(lang))
-            appendLine("The student is studying this lesson and didn't understand a specific point. Clarify it warmly like a patient, brilliant teacher with a fresh analogy or concrete example.")
+            appendLine(studySystemHeader(profile, subjectName, lang, memoryContext))
+            appendLine("The student didn't understand a specific point. Clarify it warmly with a concrete example or analogy matched to their grade.")
             appendLine("\nLesson Context:\n${lessonContext.take(3500)}")
             appendLine("\nStudent's Question:\n$studentQuestion")
         }
@@ -347,7 +512,11 @@ class GeminiStudyRepository {
         for (modelId in MODELS_FALLBACK) {
             try {
                 val thinking = if (modelId.contains("lite")) null else "minimal"
-                val payload = buildRequestJson(prompt = prompt, thinkingLevel = thinking).toString()
+                val payload = buildRequestJson(
+                    prompt = prompt,
+                    thinkingLevel = thinking,
+                    maxOutputTokens = 1400
+                ).toString()
                 val request = Request.Builder()
                     .url("$BASE_URL/$modelId:streamGenerateContent?alt=sse")
                     .addHeader("x-goog-api-key", apiKey)
@@ -358,7 +527,7 @@ class GeminiStudyRepository {
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         val errBody = response.body?.string().orEmpty()
-                        throw IOException("HTTP ${response.code}: ${extractApiError(errBody, response.code)}")
+                        throw HttpStatusException(response.code, "HTTP ${response.code}: ${extractApiError(errBody, response.code)}")
                     }
                     val source = response.body?.source() ?: throw IOException("Empty stream body")
                     while (!source.exhausted()) {
@@ -385,29 +554,31 @@ class GeminiStudyRepository {
             }
         }
 
-        // Unary fallback if SSE failed
-        val full = callGenerateContent(prompt = prompt)
+        val full = callGenerateContent(prompt = prompt, thinkingLevel = "minimal", maxOutputTokens = 1400)
         emit(full)
     }.flowOn(Dispatchers.IO)
 
     suspend fun evaluateStudentExplanation(
+        profile: UserPreferences,
+        subjectName: String,
         lessonContext: String,
         studentExplanation: String,
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): StudentEvaluation {
-        val closingRequired = if (lang == AppLanguage.AR) {
-            "عايز تدريب كمان ولا تمام كده؟"
-        } else {
+        val isEnglishSubject = subjectName.lowercase().let { it.contains("english") || it.contains("إنجليز") || it.contains("انجليز") }
+        val closingRequired = if (isEnglishSubject || lang == AppLanguage.EN) {
             "Would you like more practice, or are you all good?"
+        } else {
+            "عايز تدريب كمان ولا تمام كده؟"
         }
 
         val prompt = buildString {
-            appendLine(languageInstruction(lang))
-            appendLine("The student tried to explain the lesson back in their own words ('اشرحلي إنت فهمت إيه').")
-            appendLine("Evaluate their understanding fairly out of 10, praise what they grasped well, gently clarify anything missing or inaccurate, and set closingQuestion to: \"$closingRequired\"")
+            appendLine(studySystemHeader(profile, subjectName, lang))
+            appendLine("The student tried to explain the lesson back in their own words. Evaluate warmly out of 10 like a real encouraging Egyptian teacher. Praise what they got right, note anything missing, and mention if an informal wording would need refining on a real exam.")
+            appendLine("Set closingQuestion to: \"$closingRequired\"")
             appendLine("\nLesson Reference:\n${lessonContext.take(3500)}")
-            appendLine("\nStudent's Own Explanation:\n$studentExplanation")
+            appendLine("\nStudent's Explanation:\n$studentExplanation")
         }
 
         val schema = JSONObject()
@@ -422,7 +593,12 @@ class GeminiStudyRepository {
             )
             .put("required", JSONArray(listOf("scoreOutOf10", "praise", "corrections", "closingQuestion")))
 
-        val raw = callGenerateContent(prompt = prompt, responseSchema = schema, onRetrying = onRetrying)
+        val raw = callGenerateContent(
+            prompt = prompt,
+            responseSchema = schema,
+            thinkingLevel = "minimal",
+            onRetrying = onRetrying
+        )
         val json = JSONObject(raw)
         return StudentEvaluation(
             scoreOutOf10 = json.optInt("scoreOutOf10", 8).coerceIn(1, 10),
@@ -432,15 +608,76 @@ class GeminiStudyRepository {
         )
     }
 
+    suspend fun solveHomework(
+        profile: UserPreferences,
+        subjectName: String,
+        questionText: String?,
+        bitmaps: List<Bitmap>,
+        mode: HomeworkMode,
+        memoryContext: String,
+        lang: AppLanguage,
+        onRetrying: () -> Unit = {}
+    ): HomeworkSolution {
+        val modeInstruction = when (mode) {
+            HomeworkMode.QUICK_ANSWERS ->
+                "MODE = QUICK_ANSWERS: Put ONLY the numbered question and its direct final answer in `answersOnly` (e.g., 1) ... \\n2) ...). Leave `detailedExplanation` completely empty string \"\"."
+            HomeworkMode.DETAILED_EXPLANATION ->
+                "MODE = DETAILED_EXPLANATION: In `answersOnly`, list ALL final answers first cleanly numbered (1) ..., 2) ...). In `detailedExplanation`, underneath, explain every single numbered answer step by step clearly matching the student's grade."
+        }
+
+        val prompt = buildString {
+            appendLine(studySystemHeader(profile, subjectName, lang, memoryContext))
+            appendLine("Solve ALL homework questions shown in the attached images and/or written text accurately.")
+            appendLine("Follow any specific instructions from the student (e.g. solve only certain numbers or use a specific method).")
+            appendLine(modeInstruction)
+            if (!questionText.isNullOrBlank()) {
+                appendLine("\nStudent Homework Text & Instructions:\n$questionText")
+            }
+        }
+
+        val schema = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("answersOnly", JSONObject().put("type", "STRING"))
+                    .put("detailedExplanation", JSONObject().put("type", "STRING"))
+            )
+            .put("required", JSONArray(listOf("answersOnly", "detailedExplanation")))
+
+        val raw = callGenerateContent(
+            prompt = prompt,
+            bitmaps = bitmaps,
+            responseSchema = schema,
+            thinkingLevel = if (mode == HomeworkMode.QUICK_ANSWERS) "minimal" else "low",
+            maxOutputTokens = 2600,
+            onRetrying = onRetrying
+        )
+
+        val json = JSONObject(raw)
+        return HomeworkSolution(
+            answersOnly = json.optString("answersOnly").trim(),
+            detailedExplanation = if (mode == HomeworkMode.DETAILED_EXPLANATION) {
+                json.optString("detailedExplanation").trim()
+            } else "",
+            subjectUsed = subjectName,
+            mode = mode
+        )
+    }
+
     suspend fun generateQuickPracticeDrill(
+        profile: UserPreferences,
+        subjectName: String,
         lessonContext: String,
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): ExamQuestion {
         val list = generateExam(
+            profile = profile,
+            subjectName = subjectName,
             sourceText = lessonContext,
-            bitmap = null,
-            examType = ExamType.MIXED,
+            bitmaps = emptyList(),
+            examType = ExamType.MCQ,
             difficulty = ExamDifficulty.MEDIUM,
             count = 1,
             totalGrade = 10,
@@ -451,8 +688,10 @@ class GeminiStudyRepository {
     }
 
     suspend fun generateExam(
+        profile: UserPreferences,
+        subjectName: String,
         sourceText: String?,
-        bitmap: Bitmap?,
+        bitmaps: List<Bitmap>,
         examType: ExamType,
         difficulty: ExamDifficulty,
         count: Int,
@@ -460,33 +699,58 @@ class GeminiStudyRepository {
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): List<ExamQuestion> {
+        val isEnglishSubject = subjectName.lowercase().let { it.contains("english") || it.contains("إنجليز") || it.contains("انجليز") }
+        val tfOptions = if (isEnglishSubject || lang == AppLanguage.EN) {
+            "[\"True\", \"False\"]"
+        } else {
+            "[\"صح\", \"غلط\"]"
+        }
+
         val typeDirective = when (examType) {
-            ExamType.MCQ -> "ALL questions must be MCQ with exactly 4 distinct options."
-            ExamType.TRUE_FALSE -> if (lang == AppLanguage.AR) {
-                "ALL questions must be TRUE_FALSE with options [\"صح\", \"غلط\"]."
-            } else {
-                "ALL questions must be TRUE_FALSE with options [\"True\", \"False\"]."
-            }
-            ExamType.SHORT_ESSAY -> "ALL questions must be SHORT_ESSAY with empty options []."
-            ExamType.MIXED -> "Mix MCQ (4 options), TRUE_FALSE (2 options), and SHORT_ESSAY (empty options)."
+            ExamType.MCQ -> "ALL questions must be type MCQ with EXACTLY 4 distinct options."
+            ExamType.TRUE_FALSE -> "ALL questions must be type TRUE_FALSE with EXACTLY 2 options: $tfOptions."
+            ExamType.STEPS -> "ALL questions must be type STEPS with empty options [] and 2 to 4 clear sub-step prompts in stepPrompts (e.g. 'خطوة ١: اكتب القانون', 'خطوة ٢: عوّض بالقيم', 'خطوة ٣: الناتج النهائي')."
+            ExamType.SHORT_ESSAY -> "ALL questions must be type SHORT_ESSAY with empty options []."
+            ExamType.MIXED -> "Mix MCQ (4 options), TRUE_FALSE (2 options: $tfOptions), STEPS (stepPrompts with 2-3 steps), and SHORT_ESSAY. Include visual diagrams where helpful (e.g. Geography/Social Studies, Science, Math)."
         }
 
         val diffDirective = when (difficulty) {
-            ExamDifficulty.EASY -> "Difficulty: EASY (direct recall and foundational understanding)."
-            ExamDifficulty.MEDIUM -> "Difficulty: MEDIUM (conceptual understanding and direct application)."
-            ExamDifficulty.HARD -> "Difficulty: HARD (analytical synthesis, subtle distinctions, and exam-level challenge)."
+            ExamDifficulty.EASY -> "Difficulty: EASY (direct recall and foundational exam style)."
+            ExamDifficulty.MEDIUM -> "Difficulty: MEDIUM (conceptual understanding and standard Egyptian exam style)."
+            ExamDifficulty.HARD -> "Difficulty: HARD (analytical synthesis, trick questions, real exam rigor)."
         }
 
         val prompt = buildString {
-            appendLine(languageInstruction(lang))
-            appendLine("CRITICAL RULE: Generate exactly $count exam questions STRICTLY AND EXCLUSIVELY from the uploaded image/text content below. Do NOT introduce facts, examples, or topics that are not present in the provided content.")
+            appendLine(studySystemHeader(profile, subjectName, lang))
+            appendLine("CRITICAL EXAM RULE: Generate EXACTLY $count authentic exam questions closely matching the student's content and official grade exam style.")
+            appendLine("If the source images or text contain diagrams/maps/charts/circuits/shapes (like Social Studies, Science, Geometry), include a native structured `diagram` object so the app renders a crisp visual diagram above the question!")
+            appendLine("Valid diagramType values: NONE, FLOW_STEPS, GEOMETRY_TRIANGLE, GEOMETRY_RECT, CHART_BAR, MAP_COMPASS, LABELED_BOX.")
+            appendLine("For GEOMETRY_TRIANGLE/RECT provide side/angle labels in `labels`. For CHART_BAR provide matching `labels` and numeric `values`. For MAP_COMPASS provide compass/region labels in `labels` (order: North, East, South, West, Center). For FLOW_STEPS/LABELED_BOX provide 2-4 crisp labels.")
             appendLine(typeDirective)
             appendLine(diffDirective)
-            appendLine("Total exam grade is $totalGrade points.")
+            appendLine("Total exam grade: $totalGrade points.")
             if (!sourceText.isNullOrBlank()) {
-                appendLine("\nProvided Study Content:\n$sourceText")
+                appendLine("\nStudy Content:\n$sourceText")
             }
         }
+
+        val diagramSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put(
+                        "diagramType",
+                        JSONObject().put("type", "STRING").put(
+                            "enum",
+                            JSONArray(listOf("NONE", "FLOW_STEPS", "GEOMETRY_TRIANGLE", "GEOMETRY_RECT", "CHART_BAR", "MAP_COMPASS", "LABELED_BOX"))
+                        )
+                    )
+                    .put("title", JSONObject().put("type", "STRING"))
+                    .put("labels", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("values", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "NUMBER")))
+            )
+            .put("required", JSONArray(listOf("diagramType", "title", "labels", "values")))
 
         val questionItemSchema = JSONObject()
             .put("type", "OBJECT")
@@ -497,19 +761,16 @@ class GeminiStudyRepository {
                         "type",
                         JSONObject()
                             .put("type", "STRING")
-                            .put("enum", JSONArray(listOf("MCQ", "TRUE_FALSE", "SHORT_ESSAY")))
+                            .put("enum", JSONArray(listOf("MCQ", "TRUE_FALSE", "STEPS", "SHORT_ESSAY")))
                     )
                     .put("questionText", JSONObject().put("type", "STRING"))
-                    .put(
-                        "options",
-                        JSONObject()
-                            .put("type", "ARRAY")
-                            .put("items", JSONObject().put("type", "STRING"))
-                    )
+                    .put("options", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("stepPrompts", JSONObject().put("type", "ARRAY").put("items", JSONObject().put("type", "STRING")))
+                    .put("diagram", diagramSchema)
                     .put("correctAnswer", JSONObject().put("type", "STRING"))
                     .put("explanation", JSONObject().put("type", "STRING"))
             )
-            .put("required", JSONArray(listOf("type", "questionText", "options", "correctAnswer", "explanation")))
+            .put("required", JSONArray(listOf("type", "questionText", "options", "stepPrompts", "diagram", "correctAnswer", "explanation")))
 
         val schema = JSONObject()
             .put("type", "OBJECT")
@@ -517,18 +778,17 @@ class GeminiStudyRepository {
                 "properties",
                 JSONObject().put(
                     "questions",
-                    JSONObject()
-                        .put("type", "ARRAY")
-                        .put("items", questionItemSchema)
+                    JSONObject().put("type", "ARRAY").put("items", questionItemSchema)
                 )
             )
             .put("required", JSONArray(listOf("questions")))
 
         val raw = callGenerateContent(
             prompt = prompt,
-            bitmap = bitmap,
+            bitmaps = bitmaps,
             responseSchema = schema,
             thinkingLevel = if (difficulty == ExamDifficulty.HARD) "low" else "minimal",
+            maxOutputTokens = 3200,
             onRetrying = onRetrying
         )
 
@@ -537,14 +797,40 @@ class GeminiStudyRepository {
         val questions = mutableListOf<ExamQuestion>()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
+            val qType = item.optString("type", "MCQ")
             val optsArr = item.optJSONArray("options") ?: JSONArray()
             val opts = (0 until optsArr.length()).map { optsArr.getString(it) }
+                .let { rawOpts ->
+                    when {
+                        qType == "TRUE_FALSE" && rawOpts.size != 2 ->
+                            if (isEnglishSubject || lang == AppLanguage.EN) listOf("True", "False") else listOf("صح", "غلط")
+                        qType == "MCQ" -> rawOpts.take(4)
+                        else -> rawOpts
+                    }
+                }
+            val stepsArr = item.optJSONArray("stepPrompts") ?: JSONArray()
+            val steps = (0 until stepsArr.length()).map { stepsArr.getString(it) }.filter { it.isNotBlank() }
+
+            val dObj = item.optJSONObject("diagram")
+            val diagram = if (dObj != null && dObj.optString("diagramType", "NONE") != "NONE") {
+                val lArr = dObj.optJSONArray("labels") ?: JSONArray()
+                val vArr = dObj.optJSONArray("values") ?: JSONArray()
+                QuestionDiagram(
+                    diagramType = dObj.optString("diagramType", "NONE"),
+                    title = dObj.optString("title"),
+                    labels = (0 until lArr.length()).map { lArr.getString(it) },
+                    values = (0 until vArr.length()).map { vArr.optDouble(it, 0.0) }
+                )
+            } else null
+
             questions.add(
                 ExamQuestion(
                     index = i,
-                    type = item.optString("type", "MCQ"),
+                    type = qType,
                     questionText = item.optString("questionText"),
                     options = opts,
+                    stepPrompts = steps,
+                    diagram = diagram,
                     correctAnswer = item.optString("correctAnswer"),
                     explanation = item.optString("explanation")
                 )
@@ -572,6 +858,8 @@ class GeminiStudyRepository {
     }
 
     suspend fun gradeExam(
+        profile: UserPreferences,
+        subjectName: String,
         questions: List<ExamQuestion>,
         studentAnswers: Map<Int, String>,
         totalGrade: Int,
@@ -579,14 +867,14 @@ class GeminiStudyRepository {
         onRetrying: () -> Unit = {}
     ): ExamGradingReport {
         val perQuestionMax = totalGrade.toDouble() / questions.size.coerceAtLeast(1)
-        val essayQuestions = questions.filter { it.type == "SHORT_ESSAY" }
+        val openQuestions = questions.filter { it.type == "SHORT_ESSAY" || it.type == "STEPS" }
 
-        val aiResultMap = mutableMapOf<Int, Triple<Boolean, Double, String>>()
+        val aiResultMap = mutableMapOf<Int, GradedAiEntry>()
         var aiOverallNote = ""
 
-        if (essayQuestions.isNotEmpty()) {
+        if (openQuestions.isNotEmpty()) {
             val payload = JSONArray()
-            essayQuestions.forEach { q ->
+            openQuestions.forEach { q ->
                 payload.put(
                     JSONObject().apply {
                         put("index", q.index)
@@ -599,9 +887,13 @@ class GeminiStudyRepository {
             }
 
             val prompt = buildString {
-                appendLine(languageInstruction(lang))
-                appendLine("Grade each short essay answer fairly against modelAnswer. Award earnedRatio (0.0 to 1.0) and give brief encouraging teacher feedback.")
-                appendLine("\nQuestions and Answers:\n$payload")
+                appendLine(studySystemHeader(profile, subjectName, lang))
+                appendLine("Grade like a REAL, warm, human Egyptian teacher reviewing a student's paper.")
+                appendLine("Rules:")
+                appendLine("- If the answer is genuinely right in meaning even if phrased informally/messily, show realistic human leniency (earnedRatio 0.7 to 1.0, isCorrect = true, isLenientPass = true) AND explicitly warn them warmly in feedback: e.g. 'إجابتك صح وبسيطة، هعديهالك المرة دي بس في الامتحان الرسمي الأفضل تكتب الصياغة النموذجية عشان تضمن الدرجة كاملة.'")
+                appendLine("- For STEPS questions, award fair partial credit for each correct step.")
+                appendLine("- For completely wrong or blank answers, earnedRatio = 0.0 and give kind encouraging guidance.")
+                appendLine("\nQuestions & Student Answers:\n$payload")
             }
 
             val itemSchema = JSONObject()
@@ -612,9 +904,10 @@ class GeminiStudyRepository {
                         .put("index", JSONObject().put("type", "INTEGER"))
                         .put("isCorrect", JSONObject().put("type", "BOOLEAN"))
                         .put("earnedRatio", JSONObject().put("type", "NUMBER"))
+                        .put("isLenientPass", JSONObject().put("type", "BOOLEAN"))
                         .put("feedback", JSONObject().put("type", "STRING"))
                 )
-                .put("required", JSONArray(listOf("index", "isCorrect", "earnedRatio", "feedback")))
+                .put("required", JSONArray(listOf("index", "isCorrect", "earnedRatio", "isLenientPass", "feedback")))
 
             val schema = JSONObject()
                 .put("type", "OBJECT")
@@ -622,25 +915,28 @@ class GeminiStudyRepository {
                     "properties",
                     JSONObject()
                         .put("overallTeacherNote", JSONObject().put("type", "STRING"))
-                        .put(
-                            "items",
-                            JSONObject().put("type", "ARRAY").put("items", itemSchema)
-                        )
+                        .put("items", JSONObject().put("type", "ARRAY").put("items", itemSchema))
                 )
                 .put("required", JSONArray(listOf("overallTeacherNote", "items")))
 
-            val raw = callGenerateContent(prompt = prompt, responseSchema = schema, onRetrying = onRetrying)
+            val raw = callGenerateContent(
+                prompt = prompt,
+                responseSchema = schema,
+                thinkingLevel = "minimal",
+                onRetrying = onRetrying
+            )
             val root = JSONObject(raw)
             aiOverallNote = root.optString("overallTeacherNote")
             val itemsArr = root.optJSONArray("items") ?: JSONArray()
             for (i in 0 until itemsArr.length()) {
                 val obj = itemsArr.getJSONObject(i)
-                val idx = obj.optInt("index", essayQuestions.getOrNull(i)?.index ?: i)
+                val idx = obj.optInt("index", openQuestions.getOrNull(i)?.index ?: i)
                 val ratio = obj.optDouble("earnedRatio", if (obj.optBoolean("isCorrect")) 1.0 else 0.0)
                     .coerceIn(0.0, 1.0)
-                val isCorrect = obj.optBoolean("isCorrect", ratio >= 0.7)
+                val isCorrect = obj.optBoolean("isCorrect", ratio >= 0.65)
+                val lenient = obj.optBoolean("isLenientPass", false)
                 val fb = obj.optString("feedback")
-                aiResultMap[idx] = Triple(isCorrect, ratio, fb)
+                aiResultMap[idx] = GradedAiEntry(isCorrect, ratio, fb, lenient)
             }
         }
 
@@ -650,21 +946,24 @@ class GeminiStudyRepository {
             val isCorrect: Boolean
             val ratio: Double
             val fb: String
+            val lenient: Boolean
             if (aiEntry != null) {
-                isCorrect = aiEntry.first
-                ratio = aiEntry.second
-                fb = aiEntry.third.ifBlank { q.explanation }
+                isCorrect = aiEntry.isCorrect
+                ratio = aiEntry.ratio
+                fb = aiEntry.feedback.ifBlank { q.explanation }
+                lenient = aiEntry.isLenientPass
             } else {
                 val normStudent = normalizeAnswerText(studentAns)
                 val normCorrect = normalizeAnswerText(q.correctAnswer)
                 val match = normStudent.isNotEmpty() && normStudent == normCorrect
                 isCorrect = match
                 ratio = if (match) 1.0 else 0.0
+                lenient = false
                 fb = q.explanation.ifBlank {
                     if (match) {
                         if (lang == AppLanguage.AR) "إجابة ممتازة وصحيحة!" else "Spot on!"
                     } else {
-                        if (lang == AppLanguage.AR) "راجع الإجابة الصحيحة وأضفها لبنك الأخطاء." else "Review the correct answer."
+                        if (lang == AppLanguage.AR) "راجع الإجابة النموذجية وأضفها لبنك الأخطاء." else "Review the model answer."
                     }
                 }
             }
@@ -675,7 +974,8 @@ class GeminiStudyRepository {
                 maxPoints = (perQuestionMax * 10.0).roundToInt() / 10.0,
                 studentAnswer = studentAns,
                 correctAnswer = q.correctAnswer,
-                teacherFeedback = fb
+                teacherFeedback = fb,
+                isLenientPass = lenient
             )
         }
 
@@ -704,13 +1004,24 @@ class GeminiStudyRepository {
         )
     }
 
+    private data class GradedAiEntry(
+        val isCorrect: Boolean,
+        val ratio: Double,
+        val feedback: String,
+        val isLenientPass: Boolean
+    )
+
     suspend fun gradeSingleQuestion(
+        profile: UserPreferences,
+        subjectName: String,
         question: ExamQuestion,
         studentAnswer: String,
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): GradedQuestionResult {
         val report = gradeExam(
+            profile = profile,
+            subjectName = subjectName,
             questions = listOf(question.copy(index = 0)),
             studentAnswers = mapOf(0 to studentAnswer),
             totalGrade = 10,
@@ -721,14 +1032,16 @@ class GeminiStudyRepository {
     }
 
     suspend fun generateFlashcards(
+        profile: UserPreferences,
+        subjectName: String,
         sourceText: String?,
-        bitmap: Bitmap?,
+        bitmaps: List<Bitmap>,
         count: Int = 8,
         lang: AppLanguage,
         onRetrying: () -> Unit = {}
     ): List<GeneratedFlashcard> {
         val prompt = buildString {
-            appendLine(languageInstruction(lang))
+            appendLine(studySystemHeader(profile, subjectName, lang))
             appendLine("Create $count concise, high-retention study flashcards STRICTLY from the provided content. Each front is a clear prompt/term, and each back is a crisp memorable answer.")
             if (!sourceText.isNullOrBlank()) {
                 appendLine("\nContent:\n$sourceText")
@@ -755,8 +1068,9 @@ class GeminiStudyRepository {
 
         val raw = callGenerateContent(
             prompt = prompt,
-            bitmap = bitmap,
+            bitmaps = bitmaps,
             responseSchema = schema,
+            thinkingLevel = "minimal",
             onRetrying = onRetrying
         )
 
@@ -768,217 +1082,5 @@ class GeminiStudyRepository {
                 back = obj.optString("back")
             )
         }.filter { it.front.isNotBlank() && it.back.isNotBlank() }
-    }
-
-    suspend fun generateSmartSchedule(
-        busySlots: List<BusySlotEntity>,
-        subjects: List<SubjectPrefEntity>,
-        windowStartMinutes: Int,
-        windowEndMinutes: Int,
-        lang: AppLanguage,
-        onRetrying: () -> Unit = {}
-    ): List<ScheduleSessionEntity> {
-        val subjectListDesc = subjects.joinToString("\n") { "- ${it.name} (${it.difficulty})" }
-        val tipMap = mutableMapOf<String, String>()
-        val orderedSubjects = mutableListOf<SubjectPrefEntity>()
-
-        try {
-            val prompt = buildString {
-                appendLine(languageInstruction(lang))
-                appendLine("Order these study subjects from best calm deep-focus priority to lightest review, and provide a short 1-sentence encouraging focus tip for each:")
-                appendLine(subjectListDesc)
-            }
-            val tipSchema = JSONObject()
-                .put("type", "OBJECT")
-                .put(
-                    "properties",
-                    JSONObject()
-                        .put("subjectName", JSONObject().put("type", "STRING"))
-                        .put("focusTip", JSONObject().put("type", "STRING"))
-                )
-                .put("required", JSONArray(listOf("subjectName", "focusTip")))
-            val schema = JSONObject()
-                .put("type", "OBJECT")
-                .put(
-                    "properties",
-                    JSONObject().put("orderedTips", JSONObject().put("type", "ARRAY").put("items", tipSchema))
-                )
-                .put("required", JSONArray(listOf("orderedTips")))
-
-            val raw = callGenerateContent(
-                prompt = prompt,
-                responseSchema = schema,
-                timeoutMs = 7_500L,
-                onRetrying = onRetrying
-            )
-            val arr = JSONObject(raw).optJSONArray("orderedTips") ?: JSONArray()
-            val byName = subjects.associateBy { it.name.trim().lowercase() }
-            for (i in 0 until arr.length()) {
-                val item = arr.getJSONObject(i)
-                val sName = item.optString("subjectName")
-                val tip = item.optString("focusTip")
-                tipMap[sName.trim().lowercase()] = tip
-                byName[sName.trim().lowercase()]?.let { found ->
-                    if (orderedSubjects.none { it.id == found.id }) orderedSubjects.add(found)
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Schedule AI ordering fallback used", e)
-        }
-
-        subjects.sortedByDescending {
-            when (it.difficulty) {
-                "HARD" -> 3
-                "MEDIUM" -> 2
-                else -> 1
-            }
-        }.forEach { subj ->
-            if (orderedSubjects.none { it.id == subj.id }) {
-                orderedSubjects.add(subj)
-            }
-        }
-
-        val freeIntervals = computeFreeIntervals(windowStartMinutes, windowEndMinutes, busySlots)
-        if (freeIntervals.isEmpty()) return emptyList()
-
-        val sessions = mutableListOf<ScheduleSessionEntity>()
-        var intervalIdx = 0
-        var cursor = freeIntervals[0].first
-        var sortOrder = 0
-
-        val breakTitle = if (lang == AppLanguage.AR) "فترة راحة وتجديد نشاط" else "Calm Recharge Break"
-        val breakSub = if (lang == AppLanguage.AR) "استرخاء وشرب ماء بعيداً عن الشاشة" else "Step away, hydrate & rest eyes"
-
-        for ((idx, subj) in orderedSubjects.withIndex()) {
-            val desiredStudyMins = when (subj.difficulty) {
-                "HARD" -> 75
-                "MEDIUM" -> 45
-                else -> 30
-            }
-            val breakMins = if (subj.difficulty == "HARD") 15 else 10
-
-            while (intervalIdx < freeIntervals.size) {
-                val intervalEnd = freeIntervals[intervalIdx].second
-                val remaining = intervalEnd - cursor
-                if (remaining >= 20) break
-                intervalIdx++
-                if (intervalIdx < freeIntervals.size) {
-                    cursor = freeIntervals[intervalIdx].first
-                }
-            }
-            if (intervalIdx >= freeIntervals.size) break
-
-            val intervalEnd = freeIntervals[intervalIdx].second
-            val actualStudy = min(desiredStudyMins, intervalEnd - cursor)
-            val studyStart = cursor
-            val studyEnd = cursor + actualStudy
-            val tip = tipMap[subj.name.trim().lowercase()].orEmpty().ifBlank {
-                if (lang == AppLanguage.AR) {
-                    when (subj.difficulty) {
-                        "HARD" -> "تركيز عميق — ابدأ بأهم فكرة وحل مسألتين بتركيز هادئ"
-                        "MEDIUM" -> "مراجعة متوازنة — اربط المفاهيم الرئيسية بأسئلة سريعة"
-                        else -> "جلسة خفيفة — تثبيت المعلومات ومراجعة النقاط الأساسية"
-                    }
-                } else {
-                    when (subj.difficulty) {
-                        "HARD" -> "Deep focus block — tackle core concepts first with calm pacing"
-                        "MEDIUM" -> "Balanced block — connect key ideas with short practice"
-                        else -> "Light refresh block — consolidate key points smoothly"
-                    }
-                }
-            }
-
-            sessions.add(
-                ScheduleSessionEntity(
-                    startTime = formatMinutes(studyStart, lang),
-                    endTime = formatMinutes(studyEnd, lang),
-                    title = tip,
-                    subjectName = subj.name,
-                    difficulty = subj.difficulty,
-                    durationMinutes = actualStudy,
-                    isBreak = false,
-                    sortOrder = sortOrder++
-                )
-            )
-            cursor = studyEnd
-
-            val isLastSubject = idx == orderedSubjects.lastIndex
-            if (!isLastSubject && intervalEnd - cursor >= breakMins + 15) {
-                val breakStart = cursor
-                val breakEnd = cursor + breakMins
-                sessions.add(
-                    ScheduleSessionEntity(
-                        startTime = formatMinutes(breakStart, lang),
-                        endTime = formatMinutes(breakEnd, lang),
-                        title = breakSub,
-                        subjectName = breakTitle,
-                        difficulty = "BREAK",
-                        durationMinutes = breakMins,
-                        isBreak = true,
-                        sortOrder = sortOrder++
-                    )
-                )
-                cursor = breakEnd
-            }
-        }
-        return sessions
-    }
-
-    private fun computeFreeIntervals(
-        windowStart: Int,
-        windowEnd: Int,
-        busySlots: List<BusySlotEntity>
-    ): List<Pair<Int, Int>> {
-        if (windowEnd <= windowStart) return emptyList()
-        val blocked = mutableListOf<Pair<Int, Int>>()
-        for (slot in busySlots) {
-            if (slot.endMinutes > slot.startMinutes) {
-                blocked.add(slot.startMinutes to slot.endMinutes)
-            } else if (slot.endMinutes < slot.startMinutes) {
-                blocked.add(slot.startMinutes to 1440)
-                blocked.add(0 to slot.endMinutes)
-            }
-        }
-
-        val sortedBlocked = blocked
-            .map { (s, e) -> s.coerceIn(windowStart, windowEnd) to e.coerceIn(windowStart, windowEnd) }
-            .filter { it.second > it.first }
-            .sortedBy { it.first }
-
-        val free = mutableListOf<Pair<Int, Int>>()
-        var cursor = windowStart
-        for ((bs, be) in sortedBlocked) {
-            if (bs > cursor) {
-                free.add(cursor to bs)
-            }
-            if (be > cursor) {
-                cursor = be
-            }
-        }
-        if (cursor < windowEnd) {
-            free.add(cursor to windowEnd)
-        }
-        return free.filter { it.second - it.first >= 20 }
-    }
-
-    companion object {
-        fun formatMinutes(minutes: Int, lang: AppLanguage): String {
-            val clamped = ((minutes % 1440) + 1440) % 1440
-            val h24 = clamped / 60
-            val m = clamped % 60
-            val h12 = when {
-                h24 == 0 -> 12
-                h24 > 12 -> h24 - 12
-                else -> h24
-            }
-            val amPm = if (lang == AppLanguage.AR) {
-                if (h24 < 12) "ص" else "م"
-            } else {
-                if (h24 < 12) "AM" else "PM"
-            }
-            return String.format("%d:%02d %s", h12, m, amPm)
-        }
     }
 }
