@@ -34,10 +34,20 @@ import kotlin.math.roundToInt
 private const val TAG = "GeminiStudyRepository"
 private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 private val MODELS_FALLBACK = listOf(
-    "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite"
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite"
 )
+
+@Volatile
+private var preferredModelId: String = "gemini-3.6-flash"
+
+private fun orderedModels(): List<String> {
+    val active = preferredModelId
+    return listOf(active) + MODELS_FALLBACK.filter { it != active }
+}
 
 class GeminiStudyRepository {
 
@@ -68,8 +78,9 @@ class GeminiStudyRepository {
         return key
     }
 
-    private fun prepareBitmapBase64(bitmap: Bitmap): String {
-        val maxSide = 960
+    private fun prepareBitmapBase64(bitmap: Bitmap): String? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        val maxSide = 896
         val width = bitmap.width
         val height = bitmap.height
         val scaled = if (width > maxSide || height > maxSide) {
@@ -185,6 +196,11 @@ class GeminiStudyRepository {
         val msg = e.message.orEmpty()
         return when {
             msg.contains("key is not configured", ignoreCase = true) -> strings.keyMissingNotice
+            (e is HttpStatusException && e.statusCode in listOf(429, 503)) ||
+                msg.contains("high demand", ignoreCase = true) ||
+                msg.contains("HTTP 503", ignoreCase = true) ||
+                msg.contains("HTTP 429", ignoreCase = true) ||
+                msg.contains("overloaded", ignoreCase = true) -> strings.friendlyErrorOverloaded
             e is TruncatedResponseException ||
                 msg.contains("Unterminated", ignoreCase = true) ||
                 msg.contains("End of input", ignoreCase = true) ||
@@ -236,15 +252,22 @@ class GeminiStudyRepository {
         val mediaType = "application/json; charset=utf-8".toMediaType()
         val base64List = if (bitmaps.isNotEmpty()) {
             withContext(Dispatchers.Default) {
-                bitmaps.take(6).map { prepareBitmapBase64(it) }
+                bitmaps.take(6).mapNotNull {
+                    try {
+                        prepareBitmapBase64(it)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
             }
         } else {
             emptyList()
         }
 
         var lastError: Exception? = null
+        val modelsToTry = orderedModels()
 
-        for ((modelIdx, modelId) in MODELS_FALLBACK.withIndex()) {
+        for ((modelIdx, modelId) in modelsToTry.withIndex()) {
             var useThinking = thinkingLevel != null && !modelId.contains("lite")
             var useSearch = enableGoogleSearch
             var attempt = 0
@@ -289,6 +312,7 @@ class GeminiStudyRepository {
                             }
                         }
                     }
+                    preferredModelId = modelId
                     return result
                 } catch (e: CancellationException) {
                     throw e
@@ -306,27 +330,27 @@ class GeminiStudyRepository {
                         continue
                     }
                     if (e is TruncatedResponseException) {
-                        // Disable thinking on retry so 100% of token budget goes to the answer
                         if (useThinking && attempt < 2) {
                             useThinking = false
                             onRetrying?.invoke()
                             continue
                         }
-                        if (modelIdx < MODELS_FALLBACK.lastIndex) {
+                        if (modelIdx < modelsToTry.lastIndex) {
                             onRetrying?.invoke()
                         }
                         break
                     }
-                    val transientRateOrBusy = e is HttpStatusException && e.statusCode in listOf(429, 503)
-                    if (transientRateOrBusy && attempt < 2) {
+                    // Immediately jump to the next healthy model on 503/429/404 or network timeout
+                    if (e is HttpStatusException && e.statusCode in listOf(404, 429, 500, 503)) {
+                        if (modelIdx < modelsToTry.lastIndex) {
+                            onRetrying?.invoke()
+                        }
+                        break
+                    }
+                    if (modelIdx < modelsToTry.lastIndex) {
                         onRetrying?.invoke()
-                        delay(500L)
-                    } else {
-                        if (modelIdx < MODELS_FALLBACK.lastIndex) {
-                            onRetrying?.invoke()
-                        }
-                        break
                     }
+                    break
                 }
             }
         }
@@ -422,15 +446,20 @@ class GeminiStudyRepository {
         val defaultSubjects = CurriculumCatalog.subjectsForGrade(profile.gradeKey, profile.schoolTypeKey)
 
         val prompt = buildString {
-            appendLine("ابحث وتحقق بدقة من المنهج المصري الرسمي الحالي (${dates.gregorian} / ${dates.hijri}) لـ:")
+            appendLine("ابحث وتحقق بدقة عبر الإنترنت من المنهج المصري الرسمي ومواعيد الامتحانات بالتاريخ المحدد (اليوم: ${dates.gregorian} / ${dates.hijri}) لـ:")
             appendLine("الصف: $gradeAr | نوع التعليم: $trackAr")
             appendLine("أرجع JSON فقط بالشكل التالي بدون أي نص إضافي:")
             appendLine("""{"subjects":["..."],"examDatesSummary":"...","verifiedOverview":"...","dailyNote":"..."}""")
-            appendLine("في examDatesSummary: اذكر مواعيد امتحانات الشهر والامتحان العملي وامتحان نصف العام أو آخر العام الأقرب حسب التاريخ الحالي (${dates.gregorian}).")
-            appendLine("في verifiedOverview: اذكر ملخصاً موثقاً ومختصراً لأهم المصادر المعتمدة وعلماء المادة/الوزارة لهذا الصف.")
+            appendLine("في examDatesSummary: اذكر التواريخ المحددة (يوم/شهر/سنة بالميلادي والهجري قدر الإمكان) في أسطر واضحة ومنسقة لكل من:")
+            appendLine("- امتحانات الشهر القادمة: التاريخ")
+            appendLine("- الامتحان العملي: التاريخ")
+            appendLine("- امتحان نصف العام: التاريخ")
+            appendLine("- امتحان آخر العام: التاريخ")
+            appendLine("إذا لم يُعلن اليوم الرسمي النهائي بعد، اذكر أقرب تاريخ رسمي متوقع حسب الخريطة الزمنية لوزارة التربية والتعليم المصرية.")
+            appendLine("في verifiedOverview: اذكر ملخصاً موثقاً ومختصراً لأهم المصادر المعتمدة والكتب لهذا الصف.")
             appendLine("في dailyNote: اكتب هدفاً يومياً عملياً ومشجعاً للمذاكرة مناسب لعمر ${profile.studentAge} سنة.")
             if (lang == AppLanguage.EN) {
-                appendLine("Write examDatesSummary, verifiedOverview, and dailyNote in English.")
+                appendLine("Write examDatesSummary, verifiedOverview, and dailyNote in English with explicit calendar dates.")
             }
         }
 
@@ -564,7 +593,7 @@ class GeminiStudyRepository {
         val accumulated = StringBuilder()
 
         var streamed = false
-        for (modelId in MODELS_FALLBACK) {
+        for (modelId in orderedModels()) {
             try {
                 val thinking = if (modelId.contains("lite")) null else "minimal"
                 val payload = buildRequestJson(
@@ -600,7 +629,10 @@ class GeminiStudyRepository {
                         }
                     }
                 }
-                if (streamed) return@flow
+                if (streamed) {
+                    preferredModelId = modelId
+                    return@flow
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -742,7 +774,7 @@ class GeminiStudyRepository {
         val mediaType = "application/json; charset=utf-8".toMediaType()
         val accumulated = StringBuilder()
         var streamed = false
-        for (modelId in MODELS_FALLBACK) {
+        for (modelId in orderedModels()) {
             try {
                 val thinking = if (modelId.contains("lite")) null else "minimal"
                 val payload = buildRequestJson(
@@ -778,7 +810,10 @@ class GeminiStudyRepository {
                         }
                     }
                 }
-                if (streamed) return@flow
+                if (streamed) {
+                    preferredModelId = modelId
+                    return@flow
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -822,7 +857,8 @@ class GeminiStudyRepository {
         count: Int,
         totalGrade: Int,
         lang: AppLanguage,
-        onRetrying: () -> Unit = {}
+        onRetrying: () -> Unit = {},
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): List<ExamQuestion> {
         val isEnglishSubject = subjectName.lowercase().let { it.contains("english") || it.contains("إنجليز") || it.contains("انجليز") }
         val tfOptions = if (isEnglishSubject || lang == AppLanguage.EN) {
@@ -843,20 +879,6 @@ class GeminiStudyRepository {
             ExamDifficulty.EASY -> "Difficulty: EASY (direct recall and foundational exam style)."
             ExamDifficulty.MEDIUM -> "Difficulty: MEDIUM (conceptual understanding and standard Egyptian exam style)."
             ExamDifficulty.HARD -> "Difficulty: HARD (analytical synthesis, trick questions, real exam rigor)."
-        }
-
-        val prompt = buildString {
-            appendLine(studySystemHeader(profile, subjectName, lang))
-            appendLine("CRITICAL EXAM RULE: Generate EXACTLY $count authentic exam questions closely matching the student's content and official grade exam style.")
-            appendLine("If the source images or text contain diagrams/maps/charts/circuits/shapes (like Social Studies, Science, Geometry), include a compact `diagram` object so the app renders a crisp visual diagram above the question. Otherwise OMIT the `diagram` field completely to stay concise and fast.")
-            appendLine("Valid diagramType values: NONE, FLOW_STEPS, GEOMETRY_TRIANGLE, GEOMETRY_RECT, CHART_BAR, MAP_COMPASS, LABELED_BOX.")
-            appendLine("For GEOMETRY_TRIANGLE/RECT provide side/angle labels in `labels`. For CHART_BAR provide matching `labels` and numeric `values`. For MAP_COMPASS provide compass/region labels in `labels` (order: North, East, South, West, Center). For FLOW_STEPS/LABELED_BOX provide 2-4 crisp labels.")
-            appendLine(typeDirective)
-            appendLine(diffDirective)
-            appendLine("Total exam grade: $totalGrade points.")
-            if (!sourceText.isNullOrBlank()) {
-                appendLine("\nStudy Content:\n$sourceText")
-            }
         }
 
         val diagramSchema = JSONObject()
@@ -908,65 +930,108 @@ class GeminiStudyRepository {
             )
             .put("required", JSONArray(listOf("questions")))
 
-        val raw = callGenerateContent(
-            prompt = prompt,
-            bitmaps = bitmaps,
-            responseSchema = schema,
-            thinkingLevel = "minimal",
-            maxOutputTokens = 8192,
-            onRetrying = onRetrying
-        )
-
-        val arr = try {
-            JSONObject(raw).optJSONArray("questions") ?: JSONArray()
-        } catch (e: Exception) {
-            Log.w(TAG, "Primary exam JSON parse failed, attempting salvage", e)
-            salvageQuestionObjectsFromRaw(raw)
+        // Split large exams (30..70) into fast reliable batches of 15 so Arabic output NEVER truncates!
+        val batchSize = 15
+        val batches = mutableListOf<Int>()
+        var remaining = count.coerceAtLeast(1)
+        while (remaining > 0) {
+            val take = min(batchSize, remaining)
+            batches.add(take)
+            remaining -= take
         }
-        val questions = mutableListOf<ExamQuestion>()
-        for (i in 0 until arr.length()) {
-            val item = arr.getJSONObject(i)
-            val qType = item.optString("type", "MCQ")
-            val optsArr = item.optJSONArray("options") ?: JSONArray()
-            val opts = (0 until optsArr.length()).map { optsArr.getString(it) }
-                .let { rawOpts ->
-                    when {
-                        qType == "TRUE_FALSE" && rawOpts.size != 2 ->
-                            if (isEnglishSubject || lang == AppLanguage.EN) listOf("True", "False") else listOf("صح", "غلط")
-                        qType == "MCQ" -> rawOpts.take(4)
-                        else -> rawOpts
-                    }
+
+        val allQuestions = mutableListOf<ExamQuestion>()
+        onProgress(0, count)
+
+        for ((batchIdx, batchCount) in batches.withIndex()) {
+            val focusSlice = when {
+                batches.size == 1 -> ""
+                else -> "BATCH ${batchIdx + 1} OF ${batches.size}: Focus on distinct concepts/angles (part ${batchIdx + 1}) so questions do NOT repeat earlier batches."
+            }
+            val conciseExplanationRule = if (count >= 25) {
+                "Keep every `explanation` crisp (1 clear sentence) for speed."
+            } else ""
+
+            val prompt = buildString {
+                appendLine(studySystemHeader(profile, subjectName, lang))
+                appendLine("CRITICAL EXAM RULE: Generate EXACTLY $batchCount authentic exam questions closely matching the student's content and official grade exam style.")
+                if (focusSlice.isNotBlank()) appendLine(focusSlice)
+                if (conciseExplanationRule.isNotBlank()) appendLine(conciseExplanationRule)
+                appendLine("If the source images or text contain diagrams/maps/charts/circuits/shapes (like Social Studies, Science, Geometry), include a compact `diagram` object so the app renders a crisp visual diagram above the question. Otherwise OMIT the `diagram` field completely to stay concise and fast.")
+                appendLine("Valid diagramType values: NONE, FLOW_STEPS, GEOMETRY_TRIANGLE, GEOMETRY_RECT, CHART_BAR, MAP_COMPASS, LABELED_BOX.")
+                appendLine("For GEOMETRY_TRIANGLE/RECT provide side/angle labels in `labels`. For CHART_BAR provide matching `labels` and numeric `values`. For MAP_COMPASS provide compass/region labels in `labels` (order: North, East, South, West, Center). For FLOW_STEPS/LABELED_BOX provide 2-4 crisp labels.")
+                appendLine(typeDirective)
+                appendLine(diffDirective)
+                appendLine("Total exam grade: $totalGrade points.")
+                if (!sourceText.isNullOrBlank()) {
+                    appendLine("\nStudy Content:\n$sourceText")
                 }
-            val stepsArr = item.optJSONArray("stepPrompts") ?: JSONArray()
-            val steps = (0 until stepsArr.length()).map { stepsArr.getString(it) }.filter { it.isNotBlank() }
+            }
 
-            val dObj = item.optJSONObject("diagram")
-            val diagram = if (dObj != null && dObj.optString("diagramType", "NONE") != "NONE") {
-                val lArr = dObj.optJSONArray("labels") ?: JSONArray()
-                val vArr = dObj.optJSONArray("values") ?: JSONArray()
-                QuestionDiagram(
-                    diagramType = dObj.optString("diagramType", "NONE"),
-                    title = dObj.optString("title"),
-                    labels = (0 until lArr.length()).map { lArr.getString(it) },
-                    values = (0 until vArr.length()).map { vArr.optDouble(it, 0.0) }
-                )
-            } else null
-
-            questions.add(
-                ExamQuestion(
-                    index = i,
-                    type = qType,
-                    questionText = item.optString("questionText"),
-                    options = opts,
-                    stepPrompts = steps,
-                    diagram = diagram,
-                    correctAnswer = item.optString("correctAnswer"),
-                    explanation = item.optString("explanation")
-                )
+            val raw = callGenerateContent(
+                prompt = prompt,
+                bitmaps = bitmaps,
+                responseSchema = schema,
+                thinkingLevel = "minimal",
+                maxOutputTokens = 8192,
+                timeoutMs = 50_000L,
+                onRetrying = onRetrying
             )
+
+            val arr = try {
+                JSONObject(raw).optJSONArray("questions") ?: JSONArray()
+            } catch (e: Exception) {
+                Log.w(TAG, "Batch ${batchIdx + 1} JSON parse failed, attempting salvage", e)
+                salvageQuestionObjectsFromRaw(raw)
+            }
+
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                val qType = item.optString("type", "MCQ")
+                val optsArr = item.optJSONArray("options") ?: JSONArray()
+                val opts = (0 until optsArr.length()).map { optsArr.getString(it) }
+                    .let { rawOpts ->
+                        when {
+                            qType == "TRUE_FALSE" && rawOpts.size != 2 ->
+                                if (isEnglishSubject || lang == AppLanguage.EN) listOf("True", "False") else listOf("صح", "غلط")
+                            qType == "MCQ" -> rawOpts.take(4)
+                            else -> rawOpts
+                        }
+                    }
+                val stepsArr = item.optJSONArray("stepPrompts") ?: JSONArray()
+                val steps = (0 until stepsArr.length()).map { stepsArr.getString(it) }.filter { it.isNotBlank() }
+
+                val dObj = item.optJSONObject("diagram")
+                val diagram = if (dObj != null && dObj.optString("diagramType", "NONE") != "NONE") {
+                    val lArr = dObj.optJSONArray("labels") ?: JSONArray()
+                    val vArr = dObj.optJSONArray("values") ?: JSONArray()
+                    QuestionDiagram(
+                        diagramType = dObj.optString("diagramType", "NONE"),
+                        title = dObj.optString("title"),
+                        labels = (0 until lArr.length()).map { lArr.getString(it) },
+                        values = (0 until vArr.length()).map { vArr.optDouble(it, 0.0) }
+                    )
+                } else null
+
+                allQuestions.add(
+                    ExamQuestion(
+                        index = allQuestions.size,
+                        type = qType,
+                        questionText = item.optString("questionText"),
+                        options = opts,
+                        stepPrompts = steps,
+                        diagram = diagram,
+                        correctAnswer = item.optString("correctAnswer"),
+                        explanation = item.optString("explanation")
+                    )
+                )
+            }
+            onProgress(min(allQuestions.size, count), count)
         }
-        if (questions.isEmpty()) throw TruncatedResponseException("No complete questions parsed from response.")
-        return questions
+
+        val finalQuestions = allQuestions.take(count).mapIndexed { idx, q -> q.copy(index = idx) }
+        if (finalQuestions.isEmpty()) throw TruncatedResponseException("No complete questions parsed from response.")
+        return finalQuestions
     }
 
     /**
@@ -1050,29 +1115,6 @@ class GeminiStudyRepository {
         var aiOverallNote = ""
 
         if (openQuestions.isNotEmpty()) {
-            val payload = JSONArray()
-            openQuestions.forEach { q ->
-                payload.put(
-                    JSONObject().apply {
-                        put("index", q.index)
-                        put("type", q.type)
-                        put("question", q.questionText)
-                        put("modelAnswer", q.correctAnswer)
-                        put("studentAnswer", studentAnswers[q.index].orEmpty().ifBlank { "(No answer)" })
-                    }
-                )
-            }
-
-            val prompt = buildString {
-                appendLine(studySystemHeader(profile, subjectName, lang))
-                appendLine("Grade like a REAL, warm, human Egyptian teacher reviewing a student's paper.")
-                appendLine("Rules:")
-                appendLine("- If the answer is genuinely right in meaning even if phrased informally/messily, show realistic human leniency (earnedRatio 0.7 to 1.0, isCorrect = true, isLenientPass = true) AND explicitly warn them warmly in feedback: e.g. 'إجابتك صح وبسيطة، هعديهالك المرة دي بس في الامتحان الرسمي الأفضل تكتب الصياغة النموذجية عشان تضمن الدرجة كاملة.'")
-                appendLine("- For STEPS questions, award fair partial credit for each correct step.")
-                appendLine("- For completely wrong or blank answers, earnedRatio = 0.0 and give kind encouraging guidance.")
-                appendLine("\nQuestions & Student Answers:\n$payload")
-            }
-
             val itemSchema = JSONObject()
                 .put("type", "OBJECT")
                 .put(
@@ -1096,25 +1138,53 @@ class GeminiStudyRepository {
                 )
                 .put("required", JSONArray(listOf("overallTeacherNote", "items")))
 
-            val raw = callGenerateContent(
-                prompt = prompt,
-                responseSchema = schema,
-                thinkingLevel = "minimal",
-                maxOutputTokens = 4096,
-                onRetrying = onRetrying
-            )
-            val root = JSONObject(raw)
-            aiOverallNote = root.optString("overallTeacherNote")
-            val itemsArr = root.optJSONArray("items") ?: JSONArray()
-            for (i in 0 until itemsArr.length()) {
-                val obj = itemsArr.getJSONObject(i)
-                val idx = obj.optInt("index", openQuestions.getOrNull(i)?.index ?: i)
-                val ratio = obj.optDouble("earnedRatio", if (obj.optBoolean("isCorrect")) 1.0 else 0.0)
-                    .coerceIn(0.0, 1.0)
-                val isCorrect = obj.optBoolean("isCorrect", ratio >= 0.65)
-                val lenient = obj.optBoolean("isLenientPass", false)
-                val fb = obj.optString("feedback")
-                aiResultMap[idx] = GradedAiEntry(isCorrect, ratio, fb, lenient)
+            for (chunk in openQuestions.chunked(15)) {
+                val payload = JSONArray()
+                chunk.forEach { q ->
+                    payload.put(
+                        JSONObject().apply {
+                            put("index", q.index)
+                            put("type", q.type)
+                            put("question", q.questionText)
+                            put("modelAnswer", q.correctAnswer)
+                            put("studentAnswer", studentAnswers[q.index].orEmpty().ifBlank { "(No answer)" })
+                        }
+                    )
+                }
+
+                val prompt = buildString {
+                    appendLine(studySystemHeader(profile, subjectName, lang))
+                    appendLine("Grade like a REAL, warm, human Egyptian teacher reviewing a student's paper.")
+                    appendLine("Rules:")
+                    appendLine("- If the answer is genuinely right in meaning even if phrased informally/messily, show realistic human leniency (earnedRatio 0.7 to 1.0, isCorrect = true, isLenientPass = true) AND explicitly warn them warmly in feedback: e.g. 'إجابتك صح وبسيطة، هعديهالك المرة دي بس في الامتحان الرسمي الأفضل تكتب الصياغة النموذجية عشان تضمن الدرجة كاملة.'")
+                    appendLine("- For STEPS questions, award fair partial credit for each correct step.")
+                    appendLine("- For completely wrong or blank answers, earnedRatio = 0.0 and give kind encouraging guidance.")
+                    appendLine("- Keep feedback concise (1-2 warm sentences).")
+                    appendLine("\nQuestions & Student Answers:\n$payload")
+                }
+
+                val raw = callGenerateContent(
+                    prompt = prompt,
+                    responseSchema = schema,
+                    thinkingLevel = "minimal",
+                    maxOutputTokens = 4096,
+                    onRetrying = onRetrying
+                )
+                val root = JSONObject(raw)
+                if (aiOverallNote.isBlank()) {
+                    aiOverallNote = root.optString("overallTeacherNote")
+                }
+                val itemsArr = root.optJSONArray("items") ?: JSONArray()
+                for (i in 0 until itemsArr.length()) {
+                    val obj = itemsArr.getJSONObject(i)
+                    val idx = obj.optInt("index", chunk.getOrNull(i)?.index ?: i)
+                    val ratio = obj.optDouble("earnedRatio", if (obj.optBoolean("isCorrect")) 1.0 else 0.0)
+                        .coerceIn(0.0, 1.0)
+                    val isCorrect = obj.optBoolean("isCorrect", ratio >= 0.65)
+                    val lenient = obj.optBoolean("isLenientPass", false)
+                    val fb = obj.optString("feedback")
+                    aiResultMap[idx] = GradedAiEntry(isCorrect, ratio, fb, lenient)
+                }
             }
         }
 

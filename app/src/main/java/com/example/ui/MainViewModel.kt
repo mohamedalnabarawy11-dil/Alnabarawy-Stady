@@ -90,11 +90,12 @@ data class ExamUiState(
     val examMode: ExamMode = ExamMode.FULL_EXAM,
     val examType: ExamType = ExamType.MIXED,
     val difficulty: ExamDifficulty = ExamDifficulty.MEDIUM,
-    val questionCount: Int = 5,
-    val totalGrade: Int = 20,
+    val questionCount: Int = 30,
+    val totalGrade: Int = 100,
     val timerMinutes: Int = 0, // 0 = no timer
     val remainingSeconds: Int = 0,
     val isGenerating: Boolean = false,
+    val generationProgressText: String? = null,
     val isGrading: Boolean = false,
     val isRetrying: Boolean = false,
     val errorMessage: String? = null,
@@ -806,6 +807,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _examState.update {
                 it.copy(
                     isGenerating = true,
+                    generationProgressText = "0 / ${state.questionCount}",
                     isRetrying = false,
                     errorMessage = null,
                     questions = emptyList(),
@@ -828,7 +830,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     count = state.questionCount,
                     totalGrade = state.totalGrade,
                     lang = lang,
-                    onRetrying = { _examState.update { it.copy(isRetrying = true) } }
+                    onRetrying = { _examState.update { it.copy(isRetrying = true) } },
+                    onProgress = { done, total ->
+                        _examState.update { it.copy(generationProgressText = "$done / $total") }
+                    }
                 )
                 val timerSec = if (state.examMode == ExamMode.FULL_EXAM && state.timerMinutes > 0) {
                     state.timerMinutes * 60
@@ -836,6 +841,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _examState.update {
                     it.copy(
                         isGenerating = false,
+                        generationProgressText = null,
                         isRetrying = false,
                         questions = questions,
                         remainingSeconds = timerSec
@@ -851,6 +857,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _examState.update {
                     it.copy(
                         isGenerating = false,
+                        generationProgressText = null,
                         isRetrying = false,
                         errorMessage = aiRepo.friendlyErrorMessage(e, lang)
                     )

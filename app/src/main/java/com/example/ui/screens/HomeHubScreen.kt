@@ -232,12 +232,58 @@ fun HomeHubScreen(
             )
         }
 
-        // 3. 24-Hour Curriculum & Exam Dates Radar
+        // 3. Daily Study Goal / Tip Banner
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.contrastWhiteCardBg,
+                border = BorderStroke(1.2.dp, palette.gold),
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(palette.gold.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = strings.dailyTipTitle,
+                            tint = palette.goldDeep,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.dailyTipTitle,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = palette.goldDeep
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = dailyTip,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.contrastWhiteText
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. 24-Hour Curriculum & Exact Exam Dates Radar (At the very bottom)
         item {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = palette.cardBg,
-                border = BorderStroke(1.dp, palette.cardBorder),
+                border = BorderStroke(1.3.dp, palette.goldBorder),
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -256,7 +302,7 @@ fun HomeHubScreen(
                                 imageVector = Icons.Filled.EventAvailable,
                                 contentDescription = strings.examDatesCardTitle,
                                 tint = palette.gold,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
@@ -299,13 +345,16 @@ fun HomeHubScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    GoldHairlineDivider(color = palette.gold.copy(alpha = 0.45f))
+                    Spacer(modifier = Modifier.height(8.dp))
+
                     Text(
                         text = if (isSyncingCurriculum && curriculumCache == null) {
                             strings.syncingCurriculum
                         } else {
                             examSummary
                         },
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = palette.primaryText
                     )
                     if (!curriculumCache?.verifiedOverview.isNullOrBlank()) {
@@ -317,59 +366,13 @@ fun HomeHubScreen(
                         )
                     }
                     if (!curriculumCache?.sourcesText.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = curriculumCache?.sourcesText.orEmpty(),
                             style = MaterialTheme.typography.labelSmall,
-                            color = palette.gold.copy(alpha = 0.8f),
-                            maxLines = 1,
+                            color = palette.gold.copy(alpha = 0.85f),
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Daily Study Goal / Tip Banner at Bottom
-        item {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = palette.contrastWhiteCardBg,
-                border = BorderStroke(1.2.dp, palette.gold),
-                modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(palette.gold.copy(alpha = 0.2f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.AutoAwesome,
-                            contentDescription = strings.dailyTipTitle,
-                            tint = palette.goldDeep,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = strings.dailyTipTitle,
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                            color = palette.goldDeep
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = dailyTip,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.contrastWhiteText
                         )
                     }
                 }

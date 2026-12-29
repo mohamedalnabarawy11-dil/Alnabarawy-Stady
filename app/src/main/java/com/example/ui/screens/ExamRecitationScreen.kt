@@ -182,8 +182,13 @@ fun ExamRecitationScreen(
                 if (state.isGenerating) {
                     item {
                         Box(modifier = Modifier.widthIn(max = 760.dp)) {
+                            val loadingMsg = if (!state.generationProgressText.isNullOrBlank()) {
+                                "${strings.examProgressPrefix} ${state.generationProgressText}"
+                            } else {
+                                strings.teacherThinking
+                            }
                             TeacherLoadingCard(
-                                message = strings.teacherThinking,
+                                message = loadingMsg,
                                 retryingMessage = if (state.isRetrying) strings.retryingConnection else null
                             )
                         }
@@ -292,7 +297,7 @@ fun ExamRecitationScreen(
                                 Text(strings.questionCountLabel, style = MaterialTheme.typography.labelLarge, color = palette.gold)
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(5, 10, 15, 20).forEach { cnt ->
+                                    listOf(30, 40, 50, 60, 70).forEach { cnt ->
                                         SelectableChip(
                                             label = "$cnt",
                                             selected = state.questionCount == cnt,
@@ -304,16 +309,26 @@ fun ExamRecitationScreen(
                                 }
 
                                 Spacer(modifier = Modifier.height(12.dp))
-                                Text(strings.finalGradeLabel, style = MaterialTheme.typography.labelLarge, color = palette.gold)
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(10, 20, 50, 100).forEach { grade ->
-                                        SelectableChip(
-                                            label = "$grade",
-                                            selected = state.totalGrade == grade,
-                                            soundEngine = soundEngine,
-                                            onClick = { onTotalGradeChange(grade) },
-                                            modifier = Modifier.weight(1f)
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.gold.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.2.dp, palette.gold),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = strings.outOf100Label,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = palette.gold
+                                        )
+                                        Text(
+                                            text = "100",
+                                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = palette.primaryText
                                         )
                                     }
                                 }
@@ -326,7 +341,7 @@ fun ExamRecitationScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        listOf(0, 5, 10, 15, 30).forEach { mins ->
+                                        listOf(0, 15, 30, 45, 60, 90).forEach { mins ->
                                             val label = if (mins == 0) strings.timerOff else "$mins ${strings.minutesUnit}"
                                             SelectableChip(
                                                 label = label,

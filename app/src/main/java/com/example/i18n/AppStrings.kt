@@ -162,7 +162,10 @@ data class AppStrings(
     val homeworkFollowUpBtn: String,
     val friendlyErrorTruncated: String,
     val friendlyErrorNetwork: String,
-    val friendlyErrorGeneric: String
+    val friendlyErrorGeneric: String,
+    val friendlyErrorOverloaded: String,
+    val examProgressPrefix: String,
+    val outOf100Label: String
 )
 
 fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
@@ -314,9 +317,12 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
         homeworkFollowUpTitle = "عايز تعديل أو توضيح على الحل؟",
         homeworkFollowUpHint = "مثلاً: تمام بس بسّط رقم ٢ أو اكتب خطوات أكتر...",
         homeworkFollowUpBtn = "ابعت للأستاذ",
-        friendlyErrorTruncated = "الإجابة كانت طويلة جداً فانقطعت. قلّل عدد الأسئلة أو اضغط المحاولة مرة أخرى وسأجهزها فوراً.",
+        friendlyErrorTruncated = "الإجابة كانت طويلة جداً فانقطعت. اضغط مرة أخرى وسأجهزها على دفعات تلقائياً.",
         friendlyErrorNetwork = "الاتصال بطيء حالياً أو غير متاح. تأكد من الإنترنت وحاول مرة أخرى.",
-        friendlyErrorGeneric = "حصل خطأ بسيط أثناء تجهيز الرد. اضغط مرة أخرى وسأجهزها لك فوراً."
+        friendlyErrorGeneric = "حصل خطأ بسيط أثناء تجهيز الرد. اضغط مرة أخرى وسأجهزها لك فوراً.",
+        friendlyErrorOverloaded = "الخدمة عليها ضغط لحظي مؤقت الآن — تم تحويلك لمسار بديل، حاول بعد ثوانٍ بسيطة.",
+        examProgressPrefix = "جاري تجهيز الأسئلة:",
+        outOf100Label = "الدرجة النهائية: من ١٠٠"
     )
 
     AppLanguage.EN -> AppStrings(
@@ -467,8 +473,11 @@ fun stringsFor(lang: AppLanguage): AppStrings = when (lang) {
         homeworkFollowUpTitle = "Want a tweak or follow-up?",
         homeworkFollowUpHint = "e.g., simplify #2 or explain it another way...",
         homeworkFollowUpBtn = "Send to Tutor",
-        friendlyErrorTruncated = "The answer was too long and got cut off. Try fewer questions or tap again.",
+        friendlyErrorTruncated = "The response was too long and got cut off. Tap retry and I will batch it automatically.",
         friendlyErrorNetwork = "Connection is slow or unavailable. Check your internet and try again.",
-        friendlyErrorGeneric = "Something hiccuped while preparing the response. Please tap retry."
+        friendlyErrorGeneric = "Something hiccuped while preparing the response. Please tap retry.",
+        friendlyErrorOverloaded = "The AI service is momentarily busy — switched to a backup route, please tap again in a few seconds.",
+        examProgressPrefix = "Preparing questions:",
+        outOf100Label = "Final Grade: Out of 100"
     )
 }
